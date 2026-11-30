@@ -135,10 +135,11 @@ def sitios_geojson(request):
     acá -el cliente ya recibe "resumen_por_gas" desagregado por los tres-."""
     sitios = (
         Sitio.objects
-        .select_related("vereda", "vereda__municipio", "vereda__municipio__departamento", "disturbio")
+        .select_related("vereda", "vereda__municipio", "vereda__municipio__departamento")
         .prefetch_related(
             "unidades_muestreo__tipo",
             "unidades_muestreo__unidad_experimental__proyecto",
+            "unidades_muestreo__ecosistemas_manuales",
         )
     )
 
@@ -278,11 +279,18 @@ def sitios_geojson(request):
                 ),
                 "altitud": float(sitio.altitud) if sitio.altitud is not None else None,
                 "uso_actual": sitio.get_uso_actual_display() if sitio.uso_actual else None,
-                # Estado de conservación del sitio (vía su disturbio), con la
-                # etiqueta corta: «Natural», «Seminatural», «Manejado»…
-                "estado_conservacion": (
-                    sitio.disturbio.get_estado_conservacion_display().split(" (")[0]
-                    if sitio.disturbio_id and sitio.disturbio.estado_conservacion else None
+                # Estado de conservación del sitio: toma el primero no vacío
+                # entre los EcosistemaManual de sus unidades de muestreo (el
+                # mismo camino que usa resumen_categorico), con la etiqueta
+                # corta: «Natural», «Seminatural», «Manejado»…
+                "estado_conservacion": next(
+                    (
+                        em.get_estado_conservacion_display().split(" (")[0]
+                        for um in sitio.unidades_muestreo.all()
+                        for em in um.ecosistemas_manuales.all()
+                        if em.estado_conservacion
+                    ),
+                    None,
                 ),
                 "proyectos": list(proyectos.values()),
                 "unidades_muestreo": unidades_muestreo,
