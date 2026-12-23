@@ -2,7 +2,15 @@ from rest_framework import serializers
 
 from app.api.institucion.serializers import InstitucionSerializer
 from app.api.proyecto.serializers import ProyectoResumenSerializer
-from app.models import FuenteDatos, Institucion, Proyecto, Usuario
+from app.models import FuenteDatos, HistorialFuenteDatos, Institucion, Proyecto, Usuario
+
+
+class HistorialFuenteDatosSerializer(serializers.ModelSerializer):
+    usuario_nombre = serializers.CharField(source="usuario.nombre", default="", read_only=True)
+
+    class Meta:
+        model = HistorialFuenteDatos
+        fields = ["id", "accion", "detalle", "usuario_nombre", "created_at"]
 
 
 class FuenteDatosSerializer(serializers.ModelSerializer):
@@ -30,6 +38,10 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
         write_only=True,
         required=False,
         allow_null=True,
+    )
+    revisor_nombre = serializers.CharField(source="revisor.nombre", default="", read_only=True)
+    revisor_id = serializers.PrimaryKeyRelatedField(
+        queryset=Usuario.objects.all(), source="revisor", required=False, allow_null=True,
     )
     metodologia_label = serializers.CharField(source="get_metodologia_display", read_only=True)
     tipo_label = serializers.CharField(source="get_tipo_display", read_only=True)
@@ -59,6 +71,8 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
             "proyecto_id",
             "institucion",
             "institucion_id",
+            "revisor_nombre",
+            "revisor_id",
             "sitio",
             "fecha_datos",
             "notas",
@@ -72,6 +86,14 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
         return None
 
     def get_ultima_carga_importada_id(self, obj):
+        # Si la vista (fuentes_datos_api) ya resolvió esto en bloque para
+        # todas las fuentes del listado, usar ese mapa -evita una query por
+        # fuente (N+1), costosa con la base remota en RDS-. Si no vino en el
+        # context (ej. serialización de un solo objeto en el CRUD), cae al
+        # query original de a uno.
+        mapa = self.context.get("ultima_carga_importada_por_fuente")
+        if mapa is not None:
+            return mapa.get(obj.id)
         carga = obj.cargas.filter(estado="importado").order_by("-created_at").first()
         return carga.pk if carga else None
 
@@ -80,7 +102,11 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
         # tasks/inprogress/rediseno-carga-flujos-co2-staging-bronce.md en el
         # repo `context`) con filas que todavía no se promovieron al modelo
         # estructurado: para esto no hace falta re-analizar el archivo, solo
-        # ir directo a la vista de validación.
+        # ir directo a la vista de validación. Mismo criterio de "mapa
+        # precalculado en el context" que get_ultima_carga_importada_id.
+        mapa = self.context.get("carga_bronce_pendiente_por_fuente")
+        if mapa is not None:
+            return mapa.get(obj.id)
         carga = (
             obj.cargas.filter(filas_bronce__estado__in=["pendiente", "valido", "invalido"])
             .order_by("-created_at")

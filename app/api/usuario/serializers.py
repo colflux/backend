@@ -3,7 +3,7 @@ from django.db import transaction
 
 from rest_framework import serializers
 
-from app.models import Institucion, RolUsuario, SolicitudNivel, Usuario
+from app.models import Institucion, RolUsuario, SolicitudAccesoFuenteDatos, SolicitudNivel, Usuario
 
 
 class RolUsuarioSerializer(serializers.ModelSerializer):
@@ -30,6 +30,28 @@ class SolicitudNivelSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = ["usuario", "resuelta_por", "created_at"]
+
+
+class SolicitudAccesoFuenteDatosSerializer(serializers.ModelSerializer):
+    solicitante_nombre = serializers.CharField(source="solicitante.nombre", read_only=True)
+    fuente_datos_nombre = serializers.CharField(source="fuente_datos.nombre", read_only=True)
+    institucion_nombre = serializers.CharField(source="fuente_datos.institucion.nombre", read_only=True)
+
+    class Meta:
+        model = SolicitudAccesoFuenteDatos
+        fields = [
+            "id",
+            "solicitante",
+            "solicitante_nombre",
+            "fuente_datos",
+            "fuente_datos_nombre",
+            "institucion_nombre",
+            "motivo",
+            "estado",
+            "resuelta_por",
+            "created_at",
+        ]
+        read_only_fields = ["solicitante", "resuelta_por", "created_at"]
 
 
 class UsuarioSerializer(serializers.ModelSerializer):
@@ -62,6 +84,14 @@ class UsuarioSerializer(serializers.ModelSerializer):
         value = value.strip()
         if not value:
             raise serializers.ValidationError("El nombre es obligatorio")
+        return value
+
+    def validate_nivel(self, value):
+        if value == "super_admin":
+            request = self.context.get("request")
+            quien_edita = getattr(getattr(request, "user", None), "usuario", None)
+            if not (quien_edita and quien_edita.tiene_nivel("super_admin")):
+                raise serializers.ValidationError("Solo un super administrador puede asignar este nivel.")
         return value
 
     def _sincronizar_login(self, usuario, password):

@@ -11,7 +11,7 @@ class MuestraBiomasa(TimestampedModel):
         UnidadMuestreo, on_delete=models.PROTECT, related_name="muestras_biomasa",
         verbose_name="unidad de muestreo",
     )
-    fecha = models.DateField("fecha", null=True, blank=True, help_text="Fecha de la medición.")
+    fecha = models.DateField("fecha", null=True, blank=True, db_index=True, help_text="Fecha de la medición.")
     prod_biomasa_g = models.DecimalField(
         "producción de biomasa (g)", max_digits=12, decimal_places=4, null=True, blank=True,
         help_text="Producción de biomasa aérea medida en la parcela, en gramos.",

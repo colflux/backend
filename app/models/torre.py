@@ -147,7 +147,10 @@ class SubMuestraTorre(TimestampedModel):
     """Valor diario de una `MuestraTorre`: mismo rol que `SubmuestraGEI`, una fila por día en vez de por toma."""
 
     muestra = models.ForeignKey(MuestraTorre, on_delete=models.CASCADE, related_name="submuestras")
-    fecha = models.DateField("fecha")
+    # db_index aparte del unique_together (muestra, fecha): ese compuesto no
+    # sirve para un filtro por rango de fecha sin filtrar antes por muestra
+    # -ej. series-torre/ con ?desde=&hasta= y sin ?variable= de una sola torre-.
+    fecha = models.DateField("fecha", db_index=True)
     valor = models.DecimalField(
         "valor del flujo", max_digits=14, decimal_places=6, null=True, blank=True,
         help_text="Valor promedio del día para la variable de la muestra (MuestraTorre.tipo_variable).",

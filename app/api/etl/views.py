@@ -1,6 +1,7 @@
 import concurrent.futures
 import csv
 import decimal
+import difflib
 import io
 import json
 import logging
@@ -19,6 +20,7 @@ from django.conf import settings
 from django.core.cache import cache
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models, transaction
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
@@ -146,26 +148,22 @@ for _grupo in GRUPOS_CATALOGO:
         # se selecciona por mapeo (ver MapeoColumna.tipo_cobertura) y el valor
         # se resuelve/crea solo a partir del texto de la columna mapeada (ver
         # _procesar_fila_cobertura), no se mapea como su propia entidad.
-        # Disturbio tampoco: mismo criterio, se resuelve/crea a partir del
-        # texto de la columna mapeada en DisturbioManual (ver
-        # _procesar_fila_disturbio). TipoClasificacionEcosistema/
-        # ValorClasificacionEcosistema/EcosistemaManual/FuenteExterna/
-        # ExposicionExterna se excluyen igual: solo están en este grupo para
-        # el color/diccionario del Excel (ver _COLUMNAS_PIVOTE_METADATO_GEI),
-        # el wizard todavía no tiene su propio `_procesar_fila_*`.
-        # DisturbioManual también se excluye -deshabilitado a
-        # propósito-: su campo `disturbio` se reemplazó por `tipo`/`valor`
-        # (FK al catálogo genérico ClasificacionTipo/ValorClasificacionTipo,
-        # migración 0119_clasificacion_generica), pero `_procesar_fila_disturbio`
-        # sigue escribiendo con el kwarg viejo `disturbio` -> TypeError en
-        # cuanto se mapee una columna a esta entidad. Reactivar cuando
-        # `_procesar_fila_disturbio` se actualice al nuevo esquema.
+        # Disturbio tampoco (como entidad propia): mismo criterio, se
+        # resuelve/crea a partir del texto de la columna mapeada a
+        # DisturbioManual.valor (ver _procesar_fila_disturbio) -DisturbioManual
+        # SÍ queda seleccionable (su campo "valor" nada más, ver el bloque de
+        # abajo que lo trata como texto libre igual que CoberturaManual.valor).
+        # TipoClasificacionEcosistema/ValorClasificacionEcosistema/
+        # EcosistemaManual/FuenteExterna/ExposicionExterna se excluyen igual:
+        # solo están en este grupo para el color/diccionario del Excel (ver
+        # _COLUMNAS_PIVOTE_METADATO_GEI), el wizard todavía no tiene su
+        # propio `_procesar_fila_*`.
         SECCIONES_ETL.append({
             **_grupo,
             "entidades": [e for e in _grupo["entidades"] if e not in (
                 "ClasificacionTipo", "ValorClasificacionTipo", "ClasificacionArea", "Disturbio",
                 "TipoClasificacionEcosistema", "ValorClasificacionEcosistema", "EcosistemaManual",
-                "FuenteExterna", "ExposicionExterna", "DisturbioManual",
+                "FuenteExterna", "ExposicionExterna",
             )],
         })
     else:
@@ -478,16 +476,64 @@ def _leer_dataframe_carga(carga, hoja):
     si la fuente es remota- en cada validar/previsualizar/importar de
     sección: eso es lo que hacía lento cada clic de "Validar y guardar", sin
     importar cuántas columnas tuviera mapeadas esa sección.
+
+    Si el archivo original ya no existe en el servidor (se perdió el
+    `MEDIA_ROOT`, se rotó disco, etc.) pero esta hoja ya se volcó a la capa
+    bronce (`FilaBronce`/`CeldaBronce`, ver `_poblar_bronce`), reconstruye el
+    DataFrame desde ahí en vez de fallar: una vez que el archivo quedó
+    persistido en bronce, revalidar/corregir/ver esa carga no debería
+    depender de que el archivo original siga en disco.
+
     Devuelve una copia porque el llamador la muta in-place (ver
     `_aplicar_estrategia_nulos`)."""
     clave = f"etl_carga_df_{carga.id}_{hoja}"
     df = cache.get(clave)
     if df is None:
-        path = _resolver_ruta_fuente(carga.fuente)
-        nombre = str(path).lower()
-        df = _leer_csv(path) if nombre.endswith(".csv") else pd.read_excel(path, sheet_name=hoja)
+        try:
+            path = _resolver_ruta_fuente(carga.fuente)
+            nombre = str(path).lower()
+            df = _leer_csv(path) if nombre.endswith(".csv") else pd.read_excel(path, sheet_name=hoja)
+        except FileNotFoundError:
+            df = _reconstruir_dataframe_desde_bronce(carga, hoja)
         cache.set(clave, df, timeout=None)
     return df.copy()
+
+
+def _reconstruir_dataframe_desde_bronce(carga, hoja):
+    """Fallback de `_leer_dataframe_carga` cuando el archivo original ya no
+    está en el servidor: arma el DataFrame a partir de lo que ya quedó
+    persistido en `CeldaBronce` (texto plano), coercionando a numérico
+    columna por columna cuando TODOS los valores no vacíos de esa columna lo
+    permiten (si alguno no coercionaría, se asume que es genuinamente texto y
+    se deja tal cual). No reproduce exactamente los tipos nativos que
+    resuelve `pd.read_excel`/`pd.read_csv` (ej. fechas quedan como texto),
+    pero alcanza para revalidar/promover sin el archivo.
+
+    Si la hoja tampoco tiene filas en bronce (carga nueva, nunca poblada),
+    no hay nada de qué reconstruir: se relanza el mismo error que ya conoce
+    el frontend."""
+    orden_columnas = [c["nombre"] for c in (carga.hojas.get(hoja) or {}).get("columnas_raw", [])]
+    filas = list(FilaBronce.objects.filter(carga=carga, hoja=hoja).order_by("fila_idx").prefetch_related("celdas"))
+    if not filas:
+        raise FileNotFoundError(
+            "No se encontró el archivo registrado en la fuente (la ruta guardada ya no existe "
+            "en el servidor) y esta hoja tampoco tiene datos cargados a la capa bronce. Usa "
+            "\"O sube el archivo directamente\" para volver a cargarlo."
+        )
+
+    indices = [fila.fila_idx for fila in filas]
+    datos = {columna: [None] * len(filas) for columna in orden_columnas}
+    for i, fila in enumerate(filas):
+        for celda in fila.celdas.all():
+            datos.setdefault(celda.columna, [None] * len(filas))[i] = celda.valor
+
+    df = pd.DataFrame(datos, index=indices)
+    for columna in df.columns:
+        convertida = pd.to_numeric(df[columna], errors="coerce")
+        valores_no_numericos = df[columna].notna() & convertida.isna()
+        if not valores_no_numericos.any():
+            df[columna] = convertida
+    return df
 
 
 def _resolver_ruta_fuente(fuente):
@@ -1075,8 +1121,8 @@ def mapeo_carga(request, fuente_id, carga_id):
         mapeos = list(
             mapeos_qs.values(
                 "columna_origen", "hoja_origen", "modelo_destino", "campo_destino",
-                "transformacion", "regex_patron", "factor_escala", "mapeo_valores", "valor_constante",
-                "estrategia_nulos", "valor_relleno_manual", "tipo_cobertura", "gas_fijo",
+                "transformacion", "regex_patron", "regex_patrones_alternativos", "factor_escala", "mapeo_valores",
+                "valor_constante", "estrategia_nulos", "valor_relleno_manual", "tipo_cobertura", "gas_fijo",
                 tipo_cobertura_nombre=models.F("tipo_cobertura__nombre"),
             )
         )
@@ -1205,6 +1251,7 @@ def mapeo_carga(request, fuente_id, carga_id):
                         "hoja_origen": hoja_origen,
                         "transformacion": item.get("transformacion", "directo"),
                         "regex_patron": item.get("regex_patron", ""),
+                        "regex_patrones_alternativos": item.get("regex_patrones_alternativos") or [],
                         "factor_escala": factor_escala,
                         "mapeo_valores": item.get("mapeo_valores") or {},
                         "valor_constante": item.get("valor_constante", ""),
@@ -1343,6 +1390,38 @@ def _sugerir_hora(valor):
         return None
 
 
+def _sugerir_valor_catalogo(valor, opciones):
+    """Si `valor` no está entre `opciones` (choices/FK del campo destino)
+    pero se parece a alguna -ej. "Bogota" sin tilde vs. "Bogotá" del
+    catálogo-, devuelve la opción más parecida como *sugerencia* para que el
+    usuario la confirme o la corrija (mismo criterio no vinculante que
+    `_sugerir_hora`). `None` si no hay opciones o ninguna es lo bastante
+    parecida -alimenta `valores_invalidos_columna_bronce`, para errores
+    `fuera_de_vocabulario`.
+
+    `opciones` acepta tanto una lista plana de códigos (FK sin etiqueta
+    propia) como pares `(codigo, etiqueta)` de choices de Django -el archivo
+    de origen a veces trae la etiqueta legible completa en vez del código
+    corto que espera el campo (ej. "Localización exacta" en vez de
+    "exacta"), así que también se compara contra la etiqueta y, si matchea,
+    la sugerencia devuelta es igual el código, no la etiqueta."""
+    if not opciones:
+        return None
+    pares = [(str(o[0]), str(o[1])) if isinstance(o, (tuple, list)) else (str(o), str(o)) for o in opciones]
+    valor_str = str(valor)
+
+    etiquetas = [etiqueta for _, etiqueta in pares]
+    coincidencia_etiqueta = difflib.get_close_matches(valor_str, etiquetas, n=1, cutoff=0.6)
+    if coincidencia_etiqueta:
+        for codigo, etiqueta in pares:
+            if etiqueta == coincidencia_etiqueta[0]:
+                return codigo
+
+    codigos = [codigo for codigo, _ in pares]
+    coincidencias = difflib.get_close_matches(valor_str, codigos, n=1, cutoff=0.5)
+    return coincidencias[0] if coincidencias else None
+
+
 def _aplicar_estrategia_nulos(df, mapeos):
     """Aplica sobre el propio DataFrame -antes de validar/previsualizar/
     importar- lo que el usuario eligió para los nulos de cada columna
@@ -1365,15 +1444,25 @@ def _resolver_valor_columna(val, mapeo):
     if _es_vacio(val):
         return None
     if mapeo.transformacion == "regex" and mapeo.regex_patron:
-        try:
-            match = re.search(mapeo.regex_patron, str(val))
-        except re.error as exc:
-            # Python (a diferencia de JS, que se usa en la vista previa del
-            # frontend) exige que los lookbehind sean de ancho fijo, entre
-            # otras restricciones propias de su motor de regex.
-            raise ValueError(
-                f'El patrón regex de la columna "{mapeo.columna_origen}" no es válido para Python: {exc}'
-            ) from exc
+        # Prueba el patrón principal y, si no matchea, los alternativos en
+        # orden (`regex_patrones_alternativos`) -cubre el caso de una
+        # columna origen con más de una convención de nombres, donde un
+        # subconjunto de valores no encaja en el patrón general (ver
+        # CorregirMasivoModal.tsx, previsualización agrupada por segmentos).
+        texto = str(val)
+        match = None
+        for patron in [mapeo.regex_patron, *mapeo.regex_patrones_alternativos]:
+            try:
+                match = re.search(patron, texto)
+            except re.error as exc:
+                # Python (a diferencia de JS, que se usa en la vista previa
+                # del frontend) exige que los lookbehind sean de ancho fijo,
+                # entre otras restricciones propias de su motor de regex.
+                raise ValueError(
+                    f'Un patrón regex de la columna "{mapeo.columna_origen}" no es válido para Python: {exc}'
+                ) from exc
+            if match:
+                break
         if not match:
             return None
         val = match.group(1) if match.lastindex else match.group(0)
@@ -1483,16 +1572,17 @@ def _validar_columna(df, mapeo, dfs_por_hoja=None):
 
     errores = []
 
-    # CoberturaManual.valor es una FK a ValorClasificacionTipo, pero el
-    # texto de origen es el valor reportado (ej. "4.1.2. Turberas"), no el
-    # pk de una fila ya existente: _procesar_fila_cobertura lo resuelve/crea
-    # a partir de ese texto al momento de escribir (ver _procesar_filas),
+    # CoberturaManual.valor y DisturbioManual.valor son FK a
+    # ValorClasificacionTipo, pero el texto de origen es el valor reportado
+    # (ej. "4.1.2. Turberas", "Sequía"), no el pk de una fila ya existente:
+    # _procesar_fila_cobertura/_procesar_fila_disturbio lo resuelven/crean a
+    # partir de ese texto al momento de escribir (ver _procesar_filas),
     # igual que ya lo trata `campos_destino` de cara al frontend (es_fk:
     # False). Sin este mismo trato acá, la validación genérica de FK usa
     # los pks de ValorClasificacionTipo como "choices" y el texto de origen
     # nunca matchea -ningún valor pasaría nunca, mapeo "directo" o con
     # mapeo_valores-.
-    es_cobertura_valor_texto = modelo_destino == "CoberturaManual" and campo_destino == "valor"
+    es_cobertura_valor_texto = modelo_destino in ("CoberturaManual", "DisturbioManual") and campo_destino == "valor"
 
     campo_requerido = not getattr(field, "blank", True) and not getattr(field, "null", True)
     max_length = 160 if es_cobertura_valor_texto else getattr(field, "max_length", None)
@@ -1818,23 +1908,36 @@ def _validar_obligatorios_muestra_ambiental(mapeos, modelos_incluidos, total_fil
     mensaje entendible. Pasa sobre todo cuando la sección "Muestra
     Ambiental" se marcó "sin datos" u opcional: eso no borra mapeos sueltos
     que ya se hayan guardado para este modelo en esta hoja. `mapeos_todas_hojas`:
-    ver docstring de `_validar_obligatorios_unidad_muestreo`."""
+    ver docstring de `_validar_obligatorios_unidad_muestreo`.
+
+    Si 'UnidadMuestreo' también se importa en esta misma carga (típicamente
+    vía 'codigo_metadato' en la hoja Dato, sin mapear 'unidad_muestreo'
+    explícitamente), no hace falta un mapeo explícito: `_procesar_filas` ya
+    auto-vincula cualquier FK hacia un modelo ya resuelto para la misma fila
+    (ver su comentario "Vincular automáticamente los FK..."), igual que hace
+    con Parcela/Sitio -esto bloqueaba siempre la hoja "Flujos Dato" de la
+    plantilla real (que siempre trae columnas de clima), encontrado
+    probando en vivo, 2026-11-30, ver
+    tasks/inprogress/rediseno-carga-flujos-co2-staging-bronce.md en el repo
+    `context`."""
     if "MuestraAmbiental" not in modelos_incluidos:
         return None
 
     mapeos_ref = mapeos_todas_hojas if mapeos_todas_hojas is not None else mapeos
     campos_ma = {m.campo_destino for m in mapeos_ref if m.modelo_destino == "MuestraAmbiental"}
+    modelos_incluidos_ref = {m.modelo_destino for m in mapeos_ref}
     errores = []
     contexto = f" en la hoja '{hoja}'" if hoja else ""
 
-    if "unidad_muestreo" not in campos_ma:
+    if "unidad_muestreo" not in campos_ma and "UnidadMuestreo" not in modelos_incluidos_ref:
         errores.append({
             "fila": None, "valor": None, "tipo": "campo_obligatorio_sin_mapear",
             "mensaje": (
                 f"Clima (MuestraAmbiental) tiene columnas mapeadas{contexto} pero falta "
-                "mapear 'unidad_muestreo'. Es obligatorio: sin él no se sabe a qué lugar "
-                "corresponde la lectura. Mapea esa columna en la sección Clima, o borra el "
-                "mapeo de Clima en esta hoja si no tienes esos datos."
+                "mapear 'unidad_muestreo', y la sección 'Unidad de Muestreo' no forma "
+                "parte de esta importación, así que no se puede vincular automáticamente. "
+                "Mapea esa columna en la sección Clima, o borra el mapeo de Clima en esta "
+                "hoja si no tienes esos datos."
             ),
         })
 
@@ -2243,14 +2346,35 @@ def _campos_obligatorios_faltantes(modelo_cls, valores):
     Postgres tiraba un IntegrityError crudo de not-null constraint en vez de
     que la fila se descartara limpiamente como incompleta (bug real
     encontrado 2026-11-26 con un archivo de Biomasa donde la hoja Dato
-    referenciaba códigos de Metadato que no matcheaban exacto)."""
+    referenciaba códigos de Metadato que no matcheaban exacto).
+
+    `field.has_default()` NO alcanza para decidir si Django puede construir
+    el objeto sin este campo: un CharField/TextField con `blank=True` pero
+    sin `default` explícito (ej. UnidadMuestreo.compartimento, excluido a
+    propósito de la plantilla de Flujos, ver `_VISTAS_DESNORMALIZADAS`)
+    tiene `has_default()==False` pero Django sí lo completa solo con ''
+    (`Field.get_default()`, que cae a '' para cualquier campo de texto no
+    nulo sin default). Antes de este fix, ese falso positivo bloqueaba
+    SIEMPRE la creación de una UnidadMuestreo nueva para Flujos -nunca
+    reventaba con un error visible porque la fila simplemente quedaba
+    "incompleta" en silencio (se salta el modelo, no se marca error), lo que
+    dejaba a `MuestraGEI`/`SubmuestraGEI` sin ninguna `UnidadMuestreo` real
+    que vincular y, en la rama "genérico" (modelos sin identidad propia,
+    como `MuestraGEI`), terminaban fusionándose por error con una fila
+    EXISTENTE no relacionada que matcheaba por casualidad el resto de los
+    kwargs (bug encontrado en vivo, 2026-11-30, ver
+    tasks/inprogress/rediseno-carga-flujos-co2-staging-bronce.md en el repo
+    `context`: una `MuestraGEI` real de otro proyecto recibió 2
+    `SubmuestraGEI` de prueba). Usar `get_default() is not None` en vez de
+    `has_default()` reconoce ese '' implícito como un valor válido, igual
+    que lo haría el propio `modelo_cls(**valores)`."""
     faltantes = []
     for field in modelo_cls._meta.get_fields():
         if not getattr(field, "concrete", False) or field.auto_created:
             continue
         if getattr(field, "auto_now", False) or getattr(field, "auto_now_add", False):
             continue
-        if getattr(field, "null", True) or field.has_default():
+        if getattr(field, "null", True) or field.get_default() is not None:
             continue
         if valores.get(field.name) is None:
             faltantes.append(field.name)
@@ -2750,6 +2874,21 @@ def _procesar_filas(df, orden, mapeos_por_modelo, carga, resumen_modelos, captur
 
             if modelo == "MuestraAmbiental":
                 kwargs.setdefault("fuente_datos", carga.fuente)
+
+            if modelo == "UnidadMedida" and "codigo" not in kwargs:
+                # UnidadMedida.codigo es unique=True sin default: a
+                # diferencia de compartimento (blank=True, ver
+                # _campos_obligatorios_faltantes), acá un '' implícito
+                # rompería con IntegrityError apenas hubiera más de una
+                # unidad de medida distinta en la misma carga (ej. 'g m2/h'
+                # y 'μmol' del archivo real de IDEAM, bug encontrado en vivo
+                # 2026-11-30 probando Flujos con datos reales, ver
+                # tasks/inprogress/rediseno-carga-flujos-co2-staging-bronce.md
+                # en el repo `context`). Solo "unidad_flujo" (`simbolo`) se
+                # mapea desde la plantilla, nunca `codigo` -se reusa el
+                # mismo valor, igual que otros catálogos de esta carga
+                # (ej. UnidadExperimental.nombre vía codigo_metadato)-.
+                kwargs["codigo"] = kwargs.get("simbolo", "")
 
             filas_kwargs[fila_idx] = kwargs
 
@@ -4594,7 +4733,12 @@ def _valores_permitidos_catalogo(clave, modelo_nombre, campo_nombre):
         return sorted(
             ValorClasificacionEcosistema.objects.filter(tipo__nombre="IDEAM").values_list("valor", flat=True)
         ), "IDEAM"
-    if modelo_nombre == "ValorClasificacionTipo" and campo_nombre == "valor":
+    # DisturbioManual.valor (tipo_disturbio) es, igual que CoberturaManual.valor,
+    # un FK a ValorClasificacionTipo tratado como texto libre -ver
+    # `es_cobertura_valor_texto` en `_validar_columna`-, así que sus valores
+    # permitidos salen del mismo catálogo genérico, filtrado por el sufijo de
+    # la `clave` ("Disturbio").
+    if modelo_nombre in ("ValorClasificacionTipo", "DisturbioManual") and campo_nombre == "valor":
         sufijo = clave.split("__", 1)[1] if "__" in clave else None
         nombre_tipo = _SUFIJO_TIPO_COBERTURA.get(sufijo, sufijo)
         qs = ValorClasificacionTipo.objects.filter(tipo__nombre=nombre_tipo) if nombre_tipo else ValorClasificacionTipo.objects.all()
@@ -4874,7 +5018,7 @@ _COLUMNAS_PIVOTE_METADATO_GEI = [
     {"clave": "ValorClasificacionTipo.valor__IGBP", "modelo": "ValorClasificacionTipo", "campo": "valor", "verbose_name": "cobertura_IGBP"},
     {"clave": "ValorClasificacionTipo.valor__nombre_comun", "modelo": "ValorClasificacionTipo", "campo": "valor", "verbose_name": "cobertura_Nombre_Local"},
     {"clave": "ValorClasificacionTipo.valor__Suelo_IPCC", "modelo": "ValorClasificacionTipo", "campo": "valor", "verbose_name": "uso_suelo_IPCC"},
-    {"clave": "ValorClasificacionTipo.valor__Disturbio", "modelo": "ValorClasificacionTipo", "campo": "valor", "verbose_name": "tipo_disturbio"},
+    {"clave": "ValorClasificacionTipo.valor__Disturbio", "modelo": "DisturbioManual", "campo": "valor", "verbose_name": "tipo_disturbio"},
     {"clave": "DisturbioManual.anios_disturbio", "modelo": "DisturbioManual", "campo": "anios_disturbio", "verbose_name": "anios_disturbio"},
     {"clave": "DisturbioManual.anios_desde_fin", "modelo": "DisturbioManual", "campo": "anios_desde_fin", "verbose_name": "anios_desde_fin_disturbio"},
     {"clave": "EcosistemaManual.estado_conservacion", "modelo": "EcosistemaManual", "campo": "estado_conservacion", "verbose_name": "estado_conservacion"},
@@ -5325,7 +5469,13 @@ def _escribir_errores_en_celdas(carga, resultados_por_hoja):
     una celda, así que esa hoja queda marcada "bloqueada" (ver llamador) en
     vez de forzar la fila a inválida. Limpia errores previos antes de
     escribir los nuevos, para que una corrección (columna recién mapeada o
-    celda editada) no deje errores viejos colgando."""
+    celda editada) no deje errores viejos colgando.
+
+    De paso, deja cacheado `errores_por_columna` en `carga.hojas[hoja]` -ver
+    `listar_bronce`-: contar celdas con error agregando sobre `CeldaBronce`
+    en cada página de la vista tipo Excel escaneaba todas las celdas de la
+    hoja (sin paginar) en cada request; acá ya se recorrieron una vez al
+    escribirlos, así que cachear el conteo evita esa query repetida."""
     CeldaBronce.objects.filter(fila__carga=carga).update(error=None)
 
     celdas_por_clave = {}
@@ -5335,6 +5485,7 @@ def _escribir_errores_en_celdas(carga, resultados_por_hoja):
 
     hojas_bloqueadas = set()
     celdas_a_actualizar = []
+    conteo_errores_por_hoja = defaultdict(lambda: defaultdict(int))
     for hoja, resultados in resultados_por_hoja.items():
         for resultado in resultados:
             if "advertencia" in resultado:
@@ -5348,8 +5499,23 @@ def _escribir_errores_en_celdas(carga, resultados_por_hoja):
                     continue
                 celda.error = error["mensaje"]
                 celdas_a_actualizar.append(celda)
+                conteo_errores_por_hoja[hoja][resultado["columna"]] += 1
     if celdas_a_actualizar:
         CeldaBronce.objects.bulk_update(celdas_a_actualizar, ["error"])
+
+    # El `.update(error=None)` de arriba es carga-wide, así que hay que
+    # refrescar el cache de TODAS las hojas de la carga -no solo las que
+    # tuvieron error esta vez-, para que una hoja que quedó limpia no se
+    # quede con un conteo viejo.
+    hojas_actualizadas = dict(carga.hojas or {})
+    for hoja_nombre, meta in hojas_actualizadas.items():
+        hojas_actualizadas[hoja_nombre] = {
+            **meta,
+            "errores_por_columna": dict(conteo_errores_por_hoja.get(hoja_nombre, {})),
+        }
+    carga.hojas = hojas_actualizadas
+    carga.save(update_fields=["hojas"])
+
     return hojas_bloqueadas
 
 
@@ -5444,7 +5610,13 @@ def _aplicar_ediciones_bronce(carga, dfs_por_hoja):
         df = dfs_por_hoja.get(celda.fila.hoja)
         if df is None or celda.columna not in df.columns or celda.fila.fila_idx not in df.index:
             continue
-        df.at[celda.fila.fila_idx, celda.columna] = celda.valor
+        # "" (el usuario dejó la celda vacía a propósito, ver "Dejar vacío
+        # (null)" en CorregirMasivoModal.tsx) no se puede asignar tal cual en
+        # columnas de dtype numérico -pandas lo rechaza con
+        # "Invalid value '' for dtype 'float64'"-; None sí encaja en
+        # cualquier dtype y `_es_vacio` lo trata igual que una celda vacía.
+        valor = None if celda.valor == "" else celda.valor
+        df.at[celda.fila.fila_idx, celda.columna] = valor
 
 
 def _validar_y_promover_bronce(carga):
@@ -5610,12 +5782,21 @@ def listar_bronce(request, fuente_id, carga_id):
             celdas_ordenadas.setdefault(col, celda)
         filas_json.append({"fila_idx": fila.fila_idx, "estado": fila.estado, "celdas": celdas_ordenadas})
 
-    columnas_con_error = (
-        CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, error__isnull=False)
-        .values("columna")
-        .annotate(total=models.Count("id", distinct=True))
-    )
-    errores_por_columna = {c["columna"]: c["total"] for c in columnas_con_error}
+    meta_hoja = carga.hojas.get(hoja) or {}
+    if "errores_por_columna" in meta_hoja:
+        # Cacheado en `_escribir_errores_en_celdas` al validar -evita
+        # reagregar todas las celdas de la hoja (sin paginar) en cada
+        # página/filtro de la vista tipo Excel-.
+        errores_por_columna = meta_hoja["errores_por_columna"]
+    else:
+        # Compatibilidad con cargas procesadas antes de este cache: recalcula
+        # de la forma anterior, más costosa, solo para esas cargas viejas.
+        columnas_con_error = (
+            CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, error__isnull=False)
+            .values("columna")
+            .annotate(total=models.Count("id", distinct=True))
+        )
+        errores_por_columna = {c["columna"]: c["total"] for c in columnas_con_error}
 
     mapeadas = {
         m.columna_origen: {"modelo_destino": m.modelo_destino, "campo_destino": m.campo_destino}
@@ -5735,6 +5916,210 @@ def valores_columna_bronce(request, fuente_id, carga_id):
         {"valores": [{"valor": c["valor"], "total": c["total"]} for c in conteos]},
         json_dumps_params={"ensure_ascii": False},
     )
+
+
+@requiere_nivel("reportador")
+def puntos_geograficos_bronce(request, fuente_id, carga_id):
+    """Coordenadas (lat/lon) de las filas ya cargadas en bronce, para pintar
+    en el mapa que acompaña la "vista tipo Excel" (`EtlUploadBronce.tsx`) y
+    que el usuario vea DÓNDE caen geográficamente los datos que está
+    revisando, antes de promoverlos. Las 4 metodologías (Flujos, Biomasa,
+    MOM, COS -ver `plantilla-metadato-dato-*.md` en el repo `context`) usan
+    siempre las mismas columnas "latitud"/"longitud" mapeadas a
+    `Sitio.latitud`/`Sitio.longitud`, así que no hace falta saber la
+    metodología de antemano: se busca el mapeo por campo_destino, sea cual
+    sea su hoja."""
+    try:
+        carga = CargaArchivo.objects.get(pk=carga_id, fuente_id=fuente_id)
+    except CargaArchivo.DoesNotExist:
+        return JsonResponse({"error": "Carga no encontrada"}, status=404)
+
+    mapeo_lat = carga.mapeos.filter(campo_destino="latitud").exclude(modelo_destino="").first()
+    mapeo_lon = carga.mapeos.filter(campo_destino="longitud").exclude(modelo_destino="").first()
+    if not mapeo_lat or not mapeo_lon or mapeo_lat.hoja != mapeo_lon.hoja:
+        return JsonResponse({"puntos": [], "advertencia": "Todavía no están mapeadas 'latitud' y 'longitud'."})
+
+    hoja = mapeo_lat.hoja
+    mapeo_etiqueta = (
+        carga.mapeos.filter(hoja=hoja, campo_destino__in=("codigo_metadato", "nombre", "nombre_unidad_experimental"))
+        .exclude(modelo_destino="")
+        .first()
+    )
+
+    columnas = [mapeo_lat.columna_origen, mapeo_lon.columna_origen]
+    if mapeo_etiqueta:
+        columnas.append(mapeo_etiqueta.columna_origen)
+
+    por_fila = defaultdict(dict)
+    for fila_idx, columna, valor in CeldaBronce.objects.filter(
+        fila__carga=carga, fila__hoja=hoja, columna__in=columnas,
+    ).values_list("fila__fila_idx", "columna", "valor"):
+        por_fila[fila_idx][columna] = valor
+
+    puntos = []
+    for fila_idx, celdas in por_fila.items():
+        lat_raw, lon_raw = celdas.get(mapeo_lat.columna_origen), celdas.get(mapeo_lon.columna_origen)
+        if _es_vacio(lat_raw) or _es_vacio(lon_raw):
+            continue
+        try:
+            lat, lon = float(str(lat_raw).replace(",", ".")), float(str(lon_raw).replace(",", "."))
+        except ValueError:
+            continue
+        etiqueta = celdas.get(mapeo_etiqueta.columna_origen) if mapeo_etiqueta else None
+        puntos.append({"fila": fila_idx + 2, "lat": lat, "lon": lon, "etiqueta": etiqueta or f"Fila {fila_idx + 2}"})
+
+    return JsonResponse({"puntos": puntos}, json_dumps_params={"ensure_ascii": False})
+
+
+@requiere_nivel("reportador")
+def valores_invalidos_columna_bronce(request, fuente_id, carga_id):
+    """Valores únicos con error de UNA columna bronce de UNA hoja, agrupados
+    con su conteo y mensaje de error -alimenta el modal de corrección masiva
+    de `BronceTable.tsx` (click en el badge "⚠ Validación N"): en vez de
+    corregir celda por celda, agrupa los valores inválidos repetidos (ej. 20
+    filas con el mismo "Bogota" sin tilde) para corregirlos todos de una vez
+    con `corregir_columna_bronce_masivo`. Si la columna está mapeada a un
+    campo con choices/FK (error típico `fuera_de_vocabulario`), cada valor
+    trae además una `sugerencia` -la opción del catálogo más parecida, vía
+    `_sugerir_valor_catalogo`- que el frontend ofrece como ayuda, nunca se
+    aplica sola (ver tasks/inprogress/modulo-validaciones-sugerencias-correccion.md
+    en el repo `context`)."""
+    try:
+        carga = CargaArchivo.objects.get(pk=carga_id, fuente_id=fuente_id)
+    except CargaArchivo.DoesNotExist:
+        return JsonResponse({"error": "Carga no encontrada"}, status=404)
+
+    hoja = (request.GET.get("hoja") or "").strip()
+    columna = (request.GET.get("columna") or "").strip()
+    if not hoja or not columna:
+        return JsonResponse({"error": "Faltan los parámetros 'hoja' y 'columna'."}, status=400)
+
+    opciones_catalogo = None
+    mapeo = carga.mapeos.filter(hoja=hoja, columna_origen=columna).exclude(modelo_destino="").first()
+    if mapeo is not None and not (mapeo.modelo_destino == "CoberturaManual" and mapeo.campo_destino == "valor"):
+        try:
+            modelo_cls = apps.get_model("app", mapeo.modelo_destino)
+            field = modelo_cls._meta.get_field(mapeo.campo_destino)
+            choices = _choices_de_campo(field)
+        except Exception:
+            choices = None
+        if choices:
+            opciones_catalogo = choices
+
+    # `NULL` y `''` se ven igual en pantalla ("(vacío)") pero SQL los agrupa
+    # como valores distintos -se normalizan a '' antes de agrupar para que no
+    # aparezcan como dos grupos separados en el modal de corrección masiva.
+    conteos = (
+        CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, columna=columna, error__isnull=False)
+        .annotate(valor_norm=Coalesce("valor", models.Value(""), output_field=models.TextField()))
+        .values("valor_norm")
+        .annotate(total=models.Count("id"), mensaje=models.Max("error"))
+        .order_by("-total")
+    )
+    return JsonResponse(
+        {
+            "valores": [
+                {
+                    "valor": c["valor_norm"],
+                    "total": c["total"],
+                    "mensaje": c["mensaje"],
+                    "sugerencia": _sugerir_valor_catalogo(c["valor_norm"], opciones_catalogo),
+                }
+                for c in conteos
+            ],
+        },
+        json_dumps_params={"ensure_ascii": False},
+    )
+
+
+@csrf_exempt
+@requiere_nivel("reportador")
+def corregir_columna_bronce_masivo(request, fuente_id, carga_id):
+    """Corrige de una sola vez todas las celdas con error de una columna que
+    comparten el mismo valor inválido -mismo mecanismo que `editar_celda_bronce`
+    (marca `editado=True`, limpia el error, re-valida/promueve toda la carga),
+    pero en bloque en vez de una celda a la vez."""
+    if request.method != "PATCH":
+        return JsonResponse({"error": "Método no permitido"}, status=405)
+    try:
+        carga = CargaArchivo.objects.get(pk=carga_id, fuente_id=fuente_id)
+    except CargaArchivo.DoesNotExist:
+        return JsonResponse({"error": "Carga no encontrada"}, status=404)
+
+    try:
+        body = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    hoja = (body.get("hoja") or "").strip()
+    columna = (body.get("columna") or "").strip()
+    valor_anterior = body.get("valor_anterior")
+    valor_nuevo = body.get("valor_nuevo")
+    if not hoja or not columna or valor_nuevo is None:
+        return JsonResponse({"error": "Faltan 'hoja', 'columna' o 'valor_nuevo'."}, status=400)
+
+    celdas = CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, columna=columna, error__isnull=False)
+    if valor_anterior:
+        celdas = celdas.filter(valor=valor_anterior)
+    else:
+        # El modal agrupa NULL y '' bajo el mismo "(vacío)" -ver
+        # `valores_invalidos_columna_bronce`-, así que la corrección debe
+        # alcanzar ambos, no solo las celdas con '' literal.
+        celdas = celdas.filter(models.Q(valor__isnull=True) | models.Q(valor=""))
+    total = celdas.update(valor=str(valor_nuevo), error=None, editado=True)
+    resultado = _validar_y_promover_bronce(carga)
+    return JsonResponse(
+        {"ok": True, "total_corregidas": total, "resumen": resultado}, json_dumps_params={"ensure_ascii": False},
+    )
+
+
+@csrf_exempt
+@requiere_nivel("reportador")
+def remapear_columna_regex_bronce(request, fuente_id, carga_id):
+    """Cambia el origen de un campo ya mapeado a OTRA columna del archivo,
+    extrayendo el valor con una expresión regular -ej. "nombre_unidad_muestreo"
+    viene vacío pero el nombre está embebido en "codigo_metadato"
+    ("ECOPETROL_COS_Bosque_galeria_Yurumi_01" → "Yurumi"). Borra el mapeo
+    directo anterior de este campo (si existía, de cualquier columna origen)
+    y crea uno nuevo con `transformacion='regex'` desde la columna elegida.
+    No corre el pipeline de validación/promoción acá -el frontend ya dispara
+    `procesarBronce`/polling después de llamar este endpoint, igual que hace
+    tras `postMapeo` (`handleMapearColumna` en `EtlUploadBronce.tsx`)-."""
+    if request.method != "POST":
+        return JsonResponse({"error": "Método no permitido"}, status=405)
+    try:
+        carga = CargaArchivo.objects.get(pk=carga_id, fuente_id=fuente_id)
+    except CargaArchivo.DoesNotExist:
+        return JsonResponse({"error": "Carga no encontrada"}, status=404)
+
+    try:
+        body = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    hoja = (body.get("hoja") or "").strip()
+    modelo_destino = (body.get("modelo_destino") or "").strip()
+    campo_destino = (body.get("campo_destino") or "").strip()
+    columna_origen = (body.get("columna_origen") or "").strip()
+    regex_patron = (body.get("regex_patron") or "").strip()
+    regex_patrones_alternativos = [p.strip() for p in (body.get("regex_patrones_alternativos") or []) if p and p.strip()]
+    if not all([hoja, modelo_destino, campo_destino, columna_origen, regex_patron]):
+        return JsonResponse({"error": "Faltan 'hoja', 'modelo_destino', 'campo_destino', 'columna_origen' o 'regex_patron'."}, status=400)
+
+    for patron in [regex_patron, *regex_patrones_alternativos]:
+        try:
+            re.compile(patron)
+        except re.error as err:
+            return JsonResponse({"error": f"Regex inválida ({patron}): {err}"}, status=400)
+
+    carga.mapeos.filter(hoja=hoja, modelo_destino=modelo_destino, campo_destino=campo_destino).delete()
+    MapeoColumna.objects.create(
+        carga=carga, hoja=hoja, columna_origen=columna_origen,
+        modelo_destino=modelo_destino, campo_destino=campo_destino,
+        transformacion="regex", regex_patron=regex_patron,
+        regex_patrones_alternativos=regex_patrones_alternativos,
+    )
+    return JsonResponse({"ok": True})
 
 
 @csrf_exempt

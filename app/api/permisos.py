@@ -61,3 +61,15 @@ class EscrituraRequiereReportador(EscrituraRequiereNivel):
 
 class EscrituraRequiereAdmin(EscrituraRequiereNivel):
     nivel_minimo = "admin"
+
+
+class EscrituraFuenteDatosRequiereJurisdiccion(EscrituraRequiereReportador):
+    """Además del nivel mínimo, un `admin` (no `super_admin`) solo puede editar/borrar
+    una `FuenteDatos` si es de su propia institución o tiene `PermisoFuenteDatos` sobre ella.
+    """
+
+    def has_object_permission(self, request, view, obj):
+        if request.method in SAFE_METHODS:
+            return True
+        usuario = getattr(request.user, "usuario", None)
+        return bool(usuario and usuario.puede_gestionar_fuente(obj))
