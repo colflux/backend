@@ -134,6 +134,16 @@ def fuentes_datos_api(request):
             .values("fuente_id", "id")
         )
     }
+    bronce_completa_por_fuente = {
+        fila["fuente_id"]: fila["id"]
+        for fila in (
+            CargaArchivo.objects.filter(fuente_id__in=fuente_ids, filas_bronce__isnull=False)
+            .exclude(filas_bronce__estado__in=["pendiente", "valido", "invalido"])
+            .order_by("fuente_id", "-created_at")
+            .distinct("fuente_id")
+            .values("fuente_id", "id")
+        )
+    }
 
     fuentes = FuenteDatosSerializer(
         qs,
@@ -141,6 +151,7 @@ def fuentes_datos_api(request):
         context={
             "ultima_carga_importada_por_fuente": ultima_importada_por_fuente,
             "carga_bronce_pendiente_por_fuente": bronce_pendiente_por_fuente,
+            "carga_bronce_completa_por_fuente": bronce_completa_por_fuente,
         },
     ).data
     proyectos = ProyectoResumenSerializer(Proyecto.objects.all(), many=True).data

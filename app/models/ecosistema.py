@@ -76,8 +76,10 @@ class EcosistemaManual(TimestampedModel):
         ("Artificial_Urbano", "Artificial / Urbano (superficie no natural)"),
     ]
     estado_conservacion = models.CharField(
-        "estado de conservación", max_length=20, choices=ESTADO_CONSERVACION_CHOICES, blank=True,
-        help_text="Estado del ecosistema frente a la presencia de manejo humano (taxonomía del vocabulario IDEAM).",
+        "estado de conservación", max_length=50, choices=ESTADO_CONSERVACION_CHOICES, blank=True,
+        help_text="Estado del ecosistema frente a la presencia de manejo humano (taxonomía del vocabulario IDEAM). "
+                   "max_length ampliado respecto a las opciones del catálogo para poder aceptar valores crudos "
+                   "fuera de vocabulario (ver MapeoColumna.estrategia_invalido) sin truncarlos.",
     )
     proteccion_legal = models.TextField(
         "protección legal", blank=True,

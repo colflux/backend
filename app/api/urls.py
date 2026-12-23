@@ -5,11 +5,11 @@ from app.api.auth.views import ForgotPasswordView, LoginView, LogoutView, MeView
 from app.api.dashboard.views import DashboardView, DataModelView, VisualizerView, chart_data
 from app.api.datos.views import FuenteDatosViewSet, fuentes_datos_api
 from app.api.etl.views import (
-    archivo_fuente, campos_destino, corregir_columna_bronce_masivo, datos_carga, datos_proyecto,
-    editar_celda_bronce, estado_importacion, exportar_bronce, exportar_carga, exportar_proyecto, fk_choices_view,
-    importar_carga, importar_torre, listar_bronce, mapeo_automatico, mapeo_carga, plantilla_detalle,
-    plantilla_vacia, previsualizar_carga, procesar_bronce, regex_sugerido, remapear_columna_regex_bronce,
-    puntos_geograficos_bronce, upload_archivo, validar_carga, valores_columna_bronce,
+    archivo_fuente, cambiar_estrategia_invalido_columna_bronce, campos_destino, corregir_columna_bronce_masivo,
+    datos_carga, datos_proyecto, editar_celda_bronce, estado_importacion, exportar_bronce, exportar_carga,
+    exportar_proyecto, fk_choices_view, importar_carga, importar_torre, listar_bronce, mapeo_automatico, mapeo_carga,
+    plantilla_detalle, plantilla_vacia, previsualizar_carga, procesar_bronce, regex_sugerido,
+    remapear_columna_regex_bronce, puntos_geograficos_bronce, upload_archivo, validar_carga, valores_columna_bronce,
     valores_invalidos_columna_bronce, verificar_existencia,
 )
 from app.api.geo.views import (
@@ -84,6 +84,7 @@ urlpatterns = [
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/valores-invalidos/", valores_invalidos_columna_bronce, name="valores-invalidos-columna-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/corregir-masivo/", corregir_columna_bronce_masivo, name="corregir-columna-bronce-masivo"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/remapear-regex/", remapear_columna_regex_bronce, name="remapear-columna-regex-bronce"),
+    path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/estrategia-invalido/", cambiar_estrategia_invalido_columna_bronce, name="estrategia-invalido-columna-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/exportar/", exportar_bronce, name="exportar-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/", listar_bronce, name="listar-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/datos/", datos_carga, name="datos-carga"),

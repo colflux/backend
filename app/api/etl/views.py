@@ -26,8 +26,8 @@ from django.views.decorators.csrf import csrf_exempt
 
 from app.api.permisos import requiere_nivel
 from app.models import (
-    CargaArchivo, CeldaBronce, ClasificacionTipo, FilaBronce, FuenteDatos, MapeoColumna, MuestraTorre, Proyecto,
-    SubMuestraTorre, TorreEc, ValorClasificacionEcosistema, ValorClasificacionTipo,
+    CargaArchivo, CeldaBronce, ClasificacionTipo, FilaBronce, FuenteDatos, FuenteExterna, MapeoColumna, MuestraTorre,
+    Proyecto, SubMuestraTorre, TorreEc, ValorClasificacionEcosistema, ValorClasificacionTipo,
 )
 
 from app.catalogo.generator import COLOR_POR_MODELO, GRUPOS_CATALOGO, campo_to_catalogo, fk_choices
@@ -511,23 +511,35 @@ def _reconstruir_dataframe_desde_bronce(carga, hoja):
 
     Si la hoja tampoco tiene filas en bronce (carga nueva, nunca poblada),
     no hay nada de qué reconstruir: se relanza el mismo error que ya conoce
-    el frontend."""
+    el frontend.
+
+    Arma el dict de celdas con una sola query `.values()` (en vez de
+    `FilaBronce.objects...prefetch_related("celdas")` + iterar objetos) para
+    traer solo `fila_idx`/`columna`/`valor` -no toda la fila/celda completa
+    (timestamps, `error`, `editado`, etc.)-: con la carga corriendo contra la
+    RDS remota (ver comentario de `--timeout 60` en docker-compose.yml),
+    bajar el volumen de datos transferido achica bastante el tiempo de esta
+    reconstrucción, que antes tardaba ~30s para una carga de ~1700 filas."""
     orden_columnas = [c["nombre"] for c in (carga.hojas.get(hoja) or {}).get("columnas_raw", [])]
-    filas = list(FilaBronce.objects.filter(carga=carga, hoja=hoja).order_by("fila_idx").prefetch_related("celdas"))
-    if not filas:
+    filas_idx_ordenados = list(
+        FilaBronce.objects.filter(carga=carga, hoja=hoja).order_by("fila_idx").values_list("fila_idx", flat=True)
+    )
+    if not filas_idx_ordenados:
         raise FileNotFoundError(
             "No se encontró el archivo registrado en la fuente (la ruta guardada ya no existe "
             "en el servidor) y esta hoja tampoco tiene datos cargados a la capa bronce. Usa "
             "\"O sube el archivo directamente\" para volver a cargarlo."
         )
 
-    indices = [fila.fila_idx for fila in filas]
-    datos = {columna: [None] * len(filas) for columna in orden_columnas}
-    for i, fila in enumerate(filas):
-        for celda in fila.celdas.all():
-            datos.setdefault(celda.columna, [None] * len(filas))[i] = celda.valor
+    posicion_por_fila_idx = {fila_idx: i for i, fila_idx in enumerate(filas_idx_ordenados)}
+    datos = {columna: [None] * len(filas_idx_ordenados) for columna in orden_columnas}
+    celdas = CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja).values_list(
+        "fila__fila_idx", "columna", "valor"
+    )
+    for fila_idx, columna, valor in celdas:
+        datos.setdefault(columna, [None] * len(filas_idx_ordenados))[posicion_por_fila_idx[fila_idx]] = valor
 
-    df = pd.DataFrame(datos, index=indices)
+    df = pd.DataFrame(datos, index=filas_idx_ordenados)
     for columna in df.columns:
         convertida = pd.to_numeric(df[columna], errors="coerce")
         valores_no_numericos = df[columna].notna() & convertida.isna()
@@ -1123,6 +1135,7 @@ def mapeo_carga(request, fuente_id, carga_id):
                 "columna_origen", "hoja_origen", "modelo_destino", "campo_destino",
                 "transformacion", "regex_patron", "regex_patrones_alternativos", "factor_escala", "mapeo_valores",
                 "valor_constante", "estrategia_nulos", "valor_relleno_manual", "tipo_cobertura", "gas_fijo",
+                "orden_dominancia", "fuente_externa", "estrategia_invalido",
                 tipo_cobertura_nombre=models.F("tipo_cobertura__nombre"),
             )
         )
@@ -1226,6 +1239,27 @@ def mapeo_carga(request, fuente_id, carga_id):
                             status=400,
                         )
 
+                orden_dominancia_raw = item.get("orden_dominancia") or ""
+                orden_dominancia = ""
+                if modelo_destino == "CoberturaManual" and campo_destino == "porcentaje" and orden_dominancia_raw:
+                    if orden_dominancia_raw not in dict(MapeoColumna._meta.get_field("orden_dominancia").choices):
+                        return JsonResponse(
+                            {"error": f'orden_dominancia inválido para la columna "{columna_origen}": {orden_dominancia_raw!r}'},
+                            status=400,
+                        )
+                    orden_dominancia = orden_dominancia_raw
+
+                fuente_externa_raw = item.get("fuente_externa")
+                fuente_externa_id = None
+                if modelo_destino == "ExposicionExterna" and not _es_vacio(fuente_externa_raw):
+                    try:
+                        fuente_externa_id = int(fuente_externa_raw)
+                    except (TypeError, ValueError):
+                        return JsonResponse(
+                            {"error": f'fuente_externa inválido para la columna "{columna_origen}": {fuente_externa_raw!r}'},
+                            status=400,
+                        )
+
                 gas_fijo_raw = item.get("gas_fijo") or ""
                 gas_fijo = ""
                 if modelo_destino == "SubmuestraGEI" and campo_destino == "valor" and gas_fijo_raw:
@@ -1260,24 +1294,35 @@ def mapeo_carga(request, fuente_id, carga_id):
                         else "dejar_null",
                         "valor_relleno_manual": item.get("valor_relleno_manual", ""),
                         "tipo_cobertura_id": tipo_cobertura_id,
+                        "orden_dominancia": orden_dominancia,
+                        "fuente_externa_id": fuente_externa_id,
                         "gas_fijo": gas_fijo,
                     },
                 )
                 enviados.add((columna_origen, modelo_destino, campo_destino))
                 guardados += 1
 
-            # El frontend siempre envía el estado completo DE ESTA HOJA (columnas +
-            # atributos manuales): lo que ya no venga se elimina (p. ej. un atributo
-            # manual que se quitó o se re-apuntó a otro campo, o un destino extra
-            # removido). Acotado a `hoja`: si no, borraría los mapeos de las demás
-            # hojas de esta misma carga, que no vienen en este payload.
-            claves_actuales = set(
-                carga.mapeos.filter(hoja=hoja).values_list("columna_origen", "modelo_destino", "campo_destino")
-            )
-            for columna, modelo, campo in claves_actuales - enviados:
-                carga.mapeos.filter(
-                    hoja=hoja, columna_origen=columna, modelo_destino=modelo, campo_destino=campo,
-                ).delete()
+            # Esta limpieza asume que el payload trae el estado COMPLETO de la
+            # hoja (columnas + atributos manuales): lo que ya no venga se
+            # elimina (p. ej. un atributo manual que se quitó o se re-apuntó a
+            # otro campo, o un destino extra removido). Esa suposición solo
+            # vale para el guardado completo (`parcial=False`, el asistente de
+            # mapeo). El guardado incremental de UNA columna suelta
+            # (`parcial=True`, ver "Mapear" columna por columna en la vista
+            # tipo Excel -`handleMapearColumna` en EtlUploadBronce.tsx-) NO
+            # reenvía el resto de los mapeos ya guardados de esa hoja: correr
+            # esta limpieza ahí borraba TODO lo demás (incluido un regex
+            # armado a mano en CorregirMasivoModal.tsx) con solo mapear una
+            # columna más. Acotado a `hoja`: si no, borraría los mapeos de las
+            # demás hojas de esta misma carga, que no vienen en este payload.
+            if not parcial:
+                claves_actuales = set(
+                    carga.mapeos.filter(hoja=hoja).values_list("columna_origen", "modelo_destino", "campo_destino")
+                )
+                for columna, modelo, campo in claves_actuales - enviados:
+                    carga.mapeos.filter(
+                        hoja=hoja, columna_origen=columna, modelo_destino=modelo, campo_destino=campo,
+                    ).delete()
 
             # No degradar una carga ya importada de vuelta a "mapeado": esta
             # rama también se usa para registrar columnas sueltas en una
@@ -1591,6 +1636,8 @@ def _validar_columna(df, mapeo, dfs_por_hoja=None):
 
     tipo_campo = "CharField" if es_cobertura_valor_texto else type(field).__name__
 
+    advertencias = []
+
     for idx, val_crudo in serie.items():
         fila = int(idx) + 2
         try:
@@ -1668,22 +1715,41 @@ def _validar_columna(df, mapeo, dfs_por_hoja=None):
 
         if max_length is not None:
             if len(str(val)) > max_length:
-                errores.append({
+                error_longitud = {
                     "fila": fila,
                     "valor": py_val,
                     "tipo": "longitud_excedida",
                     "mensaje": f"Longitud {len(str(val))} supera el máximo de {max_length}",
-                })
+                }
+                # Igual que fuera_de_vocabulario: con estrategia_invalido='aceptar'
+                # no bloquea la fila, queda como advertencia. Pero a diferencia de
+                # choices, max_length SÍ es una restricción real de la columna en
+                # la base de datos -si el valor crudo sigue superando el límite al
+                # promover, igual fallaría el insert-, así que esto solo es seguro
+                # para campos cuyo max_length ya se amplió a propósito para admitir
+                # valores fuera de catálogo (ver estado_conservacion).
+                if mapeo.estrategia_invalido == "aceptar":
+                    advertencias.append(error_longitud)
+                else:
+                    errores.append(error_longitud)
                 continue
 
         if choices_valores is not None:
             if val not in choices_valores and str(val) not in choices_valores:
-                errores.append({
+                error_vocabulario = {
                     "fila": fila,
                     "valor": py_val,
                     "tipo": "fuera_de_vocabulario",
                     "mensaje": f"Valor no permitido. Opciones: {sorted(str(v) for v in choices_valores)}",
-                })
+                }
+                # estrategia_invalido='aceptar': no bloquea la fila -el valor
+                # crudo se guarda igual al promover, _armar_kwargs_modelo_fila
+                # no valida choices- pero queda visible como advertencia (no
+                # error) para corregir después sin perder el dato ya cargado.
+                if mapeo.estrategia_invalido == "aceptar":
+                    advertencias.append(error_vocabulario)
+                else:
+                    errores.append(error_vocabulario)
 
     total = len(serie)
     resultado = {
@@ -1693,6 +1759,7 @@ def _validar_columna(df, mapeo, dfs_por_hoja=None):
         "total": total,
         "ok": total - len(errores),
         "errores": errores,
+        "advertencias": advertencias,
     }
     if advertencia_cruce is not None:
         resultado["advertencia_cruce"] = advertencia_cruce["mensaje"]
@@ -2590,13 +2657,17 @@ def _procesar_fila_gei_flujo(
 def _procesar_fila_cobertura(df, fila_idx, mapeos, unidad_muestreo, resumen_modelos, pks_por_modelo, detalle, cache_objetos):
     """Resuelve los mapeos de CoberturaManual para una fila: a diferencia de
     _procesar_filas (que fusiona todos los mapeos de un modelo en un único
-    kwargs), acá cada MapeoColumna con campo_destino="valor" produce su
-    propia fila de CoberturaManual, etiquetada con el `tipo_cobertura` fijo de
-    ese mapeo (ver comentario en MapeoColumna.tipo_cobertura). `unidad_muestreo`
-    siempre es la UnidadMuestreo ya resuelta para esta misma fila -no se mapea
-    manualmente, mismo criterio que Parcela -> UnidadMuestreo-. El texto de la
-    columna se resuelve/crea como ValorClasificacionTipo (catálogo genérico),
-    no se guarda solo como texto libre."""
+    kwargs), acá cada MapeoColumna con campo_destino="valor" o "porcentaje"
+    produce su propia fila de CoberturaManual, etiquetada con el
+    `tipo_cobertura` fijo de ese mapeo (ver comentario en
+    MapeoColumna.tipo_cobertura). `unidad_muestreo` siempre es la
+    UnidadMuestreo ya resuelta para esta misma fila -no se mapea manualmente,
+    mismo criterio que Parcela -> UnidadMuestreo-. El texto de la columna se
+    resuelve/crea como ValorClasificacionTipo (catálogo genérico), no se
+    guarda solo como texto libre. "porcentaje" (cobertura_vegetal_primaria/
+    secundaria/terciaria) no trae texto de clasificación -solo un número-, así
+    que en vez de `valor` se distingue por `orden_dominancia` (fijo por
+    mapeo, ver MapeoColumna.orden_dominancia)."""
     CoberturaManual = apps.get_model("app", "CoberturaManual")
     ValorClasificacionTipo = apps.get_model("app", "ValorClasificacionTipo")
 
@@ -2604,6 +2675,54 @@ def _procesar_fila_cobertura(df, fila_idx, mapeos, unidad_muestreo, resumen_mode
         return
 
     for mapeo in mapeos:
+        if mapeo.campo_destino == "porcentaje":
+            if mapeo.transformacion == "constante":
+                valor = None if _es_vacio(mapeo.valor_constante) else mapeo.valor_constante
+            else:
+                val_crudo = df[mapeo.columna_origen].iloc[fila_idx]
+                try:
+                    valor = _resolver_valor_columna(val_crudo, mapeo)
+                except ValueError:
+                    continue
+            if _es_vacio(valor):
+                continue
+            try:
+                porcentaje = _coercionar_valor(valor, CoberturaManual._meta.get_field("porcentaje"))
+            except (ValueError, TypeError):
+                continue
+
+            campos_cobertura = {
+                "unidad_muestreo": unidad_muestreo, "tipo": mapeo.tipo_cobertura,
+                "orden_dominancia": mapeo.orden_dominancia,
+            }
+            clave = _clave_cache_objeto("CoberturaManual", campos_cobertura)
+            if clave is not None and clave in cache_objetos:
+                obj, creado = cache_objetos[clave], False
+            else:
+                obj, creado = CoberturaManual.objects.get_or_create(
+                    unidad_muestreo=unidad_muestreo, tipo=mapeo.tipo_cobertura, orden_dominancia=mapeo.orden_dominancia,
+                    defaults={"porcentaje": porcentaje},
+                )
+                if not creado and obj.porcentaje != porcentaje:
+                    obj.porcentaje = porcentaje
+                    obj.save(update_fields=["porcentaje"])
+                if clave is not None:
+                    cache_objetos[clave] = obj
+            resumen_modelos["CoberturaManual"]["creados" if creado else "reutilizados"] += 1
+            pks_por_modelo.setdefault("CoberturaManual", set()).add(obj.pk)
+
+            if detalle is not None:
+                bucket = detalle.setdefault("CoberturaManual", {})
+                if obj.pk not in bucket and len(bucket) < _PREVIEW_MAX_POR_MODELO:
+                    bucket[obj.pk] = {
+                        "accion": "creado" if creado else "reutilizado",
+                        "campos": _representar_kwargs({
+                            "unidad_muestreo": unidad_muestreo, "tipo": mapeo.tipo_cobertura,
+                            "orden_dominancia": mapeo.orden_dominancia, "porcentaje": porcentaje,
+                        }),
+                    }
+            continue
+
         if mapeo.campo_destino != "valor":
             continue
 
@@ -2750,6 +2869,70 @@ def _procesar_fila_disturbio(df, fila_idx, mapeos, unidad_muestreo, resumen_mode
                 }
 
 
+def _procesar_fila_exposicion(df, fila_idx, mapeos, unidad_muestreo, resumen_modelos, pks_por_modelo, detalle, cache_objetos):
+    """Resuelve los mapeos de ExposicionExterna para una fila: mismo criterio
+    que la rama "porcentaje" de _procesar_fila_cobertura, cada MapeoColumna
+    con campo_destino="distancia_m" produce su propia fila de
+    ExposicionExterna, etiquetada con la `fuente_externa` fija de ese mapeo
+    (distancia_drenaje/fuego/pastoreo/cultivo -> FuenteExterna.nombre
+    "Drenaje"/"Fuego"/"Pastoreo"/"Cultivo"). `unidad_muestreo` siempre es la
+    UnidadMuestreo ya resuelta para esta misma fila -no se mapea manualmente,
+    mismo criterio que CoberturaManual.unidad_muestreo-."""
+    ExposicionExternaModelo = apps.get_model("app", "ExposicionExterna")
+
+    if unidad_muestreo is None:
+        return
+
+    for mapeo in mapeos:
+        if mapeo.campo_destino != "distancia_m":
+            continue
+
+        if mapeo.transformacion == "constante":
+            valor = None if _es_vacio(mapeo.valor_constante) else mapeo.valor_constante
+        else:
+            val_crudo = df[mapeo.columna_origen].iloc[fila_idx]
+            try:
+                valor = _resolver_valor_columna(val_crudo, mapeo)
+            except ValueError:
+                continue
+
+        if _es_vacio(valor):
+            continue
+        try:
+            distancia = _coercionar_valor(valor, ExposicionExternaModelo._meta.get_field("distancia_m"))
+        except (ValueError, TypeError):
+            continue
+
+        campos_exposicion = {
+            "unidad_muestreo": unidad_muestreo, "fuente": mapeo.fuente_externa,
+        }
+        clave = _clave_cache_objeto("ExposicionExterna", campos_exposicion)
+        if clave is not None and clave in cache_objetos:
+            obj, creado = cache_objetos[clave], False
+        else:
+            obj, creado = ExposicionExternaModelo.objects.get_or_create(
+                unidad_muestreo=unidad_muestreo, fuente=mapeo.fuente_externa,
+                defaults={"distancia_m": distancia},
+            )
+            if not creado and obj.distancia_m != distancia:
+                obj.distancia_m = distancia
+                obj.save(update_fields=["distancia_m"])
+            if clave is not None:
+                cache_objetos[clave] = obj
+        resumen_modelos["ExposicionExterna"]["creados" if creado else "reutilizados"] += 1
+        pks_por_modelo.setdefault("ExposicionExterna", set()).add(obj.pk)
+
+        if detalle is not None:
+            bucket = detalle.setdefault("ExposicionExterna", {})
+            if obj.pk not in bucket and len(bucket) < _PREVIEW_MAX_POR_MODELO:
+                bucket[obj.pk] = {
+                    "accion": "creado" if creado else "reutilizado",
+                    "campos": _representar_kwargs({
+                        "unidad_muestreo": unidad_muestreo, "fuente": mapeo.fuente_externa, "distancia_m": distancia,
+                    }),
+                }
+
+
 def _procesar_filas(df, orden, mapeos_por_modelo, carga, resumen_modelos, capturar_detalle=False, dfs_por_hoja=None, es_correccion=False):
     """Recorre cada modelo en `orden` (uno a la vez, sobre TODAS las filas) y
     crea/reutiliza sus instancias en lote, vinculando por FK las que ya se
@@ -2819,6 +3002,19 @@ def _procesar_filas(df, orden, mapeos_por_modelo, carga, resumen_modelos, captur
         if modelo == "DisturbioManual":
             for fila_idx in range(total_filas):
                 _procesar_fila_disturbio(
+                    df, fila_idx, mapeos, resueltos.get("UnidadMuestreo", {}).get(fila_idx),
+                    resumen_modelos, pks_por_modelo, detalle, cache_objetos,
+                )
+            continue
+
+        # Mismo caso especial que CoberturaManual (rama "porcentaje"): cada
+        # fila puede traer varias columnas de distancia a fuentes externas
+        # (drenaje/fuego/pastoreo/cultivo), y cada una se vuelve su propia
+        # fila de ExposicionExterna, distinguida por `fuente_externa` fijo
+        # del mapeo (ver _procesar_fila_exposicion).
+        if modelo == "ExposicionExterna":
+            for fila_idx in range(total_filas):
+                _procesar_fila_exposicion(
                     df, fila_idx, mapeos, resueltos.get("UnidadMuestreo", {}).get(fila_idx),
                     resumen_modelos, pks_por_modelo, detalle, cache_objetos,
                 )
@@ -4718,6 +4914,53 @@ _SUFIJO_TIPO_COBERTURA = {
 }
 
 
+# Sufijo de `clave` -> `CoberturaManual.orden_dominancia` (ver
+# `_COLUMNAS_PIVOTE_METADATO_GEI`: cobertura_vegetal_primaria/secundaria/
+# terciaria comparten tipo_cobertura "Vegetacion_funcional" y se distinguen
+# por esto en vez de por `tipo_cobertura`, ver _procesar_fila_cobertura).
+_SUFIJO_ORDEN_DOMINANCIA = {"pri": "Primaria", "sec": "Secundaria", "ter": "Terciaria"}
+
+
+def _orden_dominancia_desde_clave(clave):
+    if "__" not in clave:
+        return ""
+    sufijo = clave.split("__", 1)[1]
+    return _SUFIJO_ORDEN_DOMINANCIA.get(sufijo, "")
+
+
+def _tipo_cobertura_id_desde_clave(clave):
+    """Resuelve el pk de `ClasificacionTipo` a partir del sufijo de `clave`
+    (ej. "ValorClasificacionTipo.valor__IPCC" -> IPCC), mismo criterio que
+    `_valores_permitidos_catalogo`. Usado para que la vista tipo Excel pueda
+    auto-mapear columnas "ambiguas" (mismo modelo+campo, ej. todas las de
+    cobertura apuntan a `ValorClasificacionTipo.valor`) sin pedirle al
+    usuario que elija el sistema de clasificación a mano: el nombre de la
+    columna en la plantilla YA lo identifica (ver `_SUFIJO_TIPO_COBERTURA`),
+    así que no es una ambigüedad real para una carga por plantilla."""
+    if "__" not in clave:
+        return None
+    sufijo = clave.split("__", 1)[1]
+    nombre_tipo = _SUFIJO_TIPO_COBERTURA.get(sufijo, sufijo)
+    return ClasificacionTipo.objects.filter(nombre=nombre_tipo).values_list("id", flat=True).first()
+
+
+# Sufijo de `clave` -> `FuenteExterna.nombre` (ver `_COLUMNAS_PIVOTE_METADATO_GEI`:
+# distancia_drenaje/fuego/pastoreo/cultivo comparten modelo+campo
+# ExposicionExterna.distancia_m y se distinguen por esto, mismo criterio que
+# `_tipo_cobertura_id_desde_clave`/`_orden_dominancia_desde_clave`).
+_SUFIJO_FUENTE_EXTERNA = {"drenaje": "Drenaje", "fuego": "Fuego", "pastoreo": "Pastoreo", "cultivo": "Cultivo"}
+
+
+def _fuente_externa_id_desde_clave(clave):
+    if "__" not in clave:
+        return None
+    sufijo = clave.split("__", 1)[1]
+    nombre_fuente = _SUFIJO_FUENTE_EXTERNA.get(sufijo)
+    if nombre_fuente is None:
+        return None
+    return FuenteExterna.objects.filter(nombre=nombre_fuente).values_list("id", flat=True).first()
+
+
 def _valores_permitidos_catalogo(clave, modelo_nombre, campo_nombre):
     """Para las columnas de cobertura/ecosistema/disturbio el campo real
     (`ValorClasificacionTipo.valor`, `ValorClasificacionEcosistema.valor`)
@@ -5394,14 +5637,46 @@ def _sugerir_mapeos_columnas_bronce(carga):
             if columna is None:
                 sin_match.append(nombre)
                 continue
+            tipo_cobertura_id = None
+            orden_dominancia = ""
+            fuente_externa_id = None
             if conteo_modelo_campo[(columna["modelo"], columna["campo"])] > 1:
-                ambiguas.append(nombre)
-                continue
+                # No es ambigüedad real si la plantilla ya fija, por nombre de
+                # columna, a qué sistema de clasificación (`tipo_cobertura`,
+                # ej. cobertura_IPCC/CLC/...), a qué orden de dominancia
+                # (`orden_dominancia`, ej. porc_cobertura_vegetal_primaria/
+                # secundaria/terciaria), o a qué fuente externa
+                # (`fuente_externa`, ej. distancia_drenaje/fuego/pastoreo/
+                # cultivo) corresponde -solo queda "ambigua" de verdad si
+                # ninguno de los tres resuelve algo (ver
+                # `_tipo_cobertura_id_desde_clave`/`_orden_dominancia_desde_clave`/
+                # `_fuente_externa_id_desde_clave`).
+                tipo_cobertura_id = _tipo_cobertura_id_desde_clave(columna.get("clave", ""))
+                orden_dominancia = _orden_dominancia_desde_clave(columna.get("clave", ""))
+                fuente_externa_id = _fuente_externa_id_desde_clave(columna.get("clave", ""))
+                if tipo_cobertura_id is None and not orden_dominancia and fuente_externa_id is None:
+                    ambiguas.append(nombre)
+                    continue
+            # `_COLUMNAS_PIVOTE_METADATO_GEI` usa "ValorClasificacionTipo" como
+            # modelo conceptual de estas columnas (para el Excel/diccionario de
+            # datos, donde el destino final del valor sí es ese catálogo), pero
+            # el pipeline de promoción -y el wizard manual, ver MapeoRow.tsx-
+            # solo sabe procesar estas filas con `modelo_destino="CoberturaManual"`
+            # (ver _procesar_fila_cobertura, que resuelve/crea el
+            # ValorClasificacionTipo por dentro). Dejarlo como
+            # "ValorClasificacionTipo" dejaría el mapeo "sin errores" pero sin
+            # generar ningún dato real -ese modelo no se procesa fila por fila-.
+            modelo_destino = columna["modelo"]
+            if modelo_destino == "ValorClasificacionTipo" and columna["campo"] == "valor":
+                modelo_destino = "CoberturaManual"
             mapeos.append({
                 "columna_origen": nombre,
-                "modelo_destino": columna["modelo"],
+                "modelo_destino": modelo_destino,
                 "campo_destino": columna["campo"],
                 "transformacion": "directo",
+                "tipo_cobertura_id": tipo_cobertura_id,
+                "orden_dominancia": orden_dominancia,
+                "fuente_externa_id": fuente_externa_id,
             })
         resultado[hoja_archivo] = {"mapeos": mapeos, "columnas_sin_match": sin_match, "columnas_ambiguas": ambiguas}
     return resultado
@@ -5437,14 +5712,36 @@ def _crear_mapeos_automaticos_bronce(carga):
     anterior, o por el asistente manual si el usuario ya resolvió algo a
     mano antes de llegar acá)."""
     sugerencias = _sugerir_mapeos_columnas_bronce(carga)
+    # Ojo: la clave NO incluye `columna_origen`. Esta sugerencia es un match
+    # exacto de NOMBRE de columna contra la plantilla (ver
+    # `_sugerir_mapeos_columnas_bronce`), así que si el campo destino ya
+    # tiene un mapeo propio desde OTRA columna (ej. un regex armado a mano
+    # en CorregirMasivoModal.tsx que extrae el valor de "codigo_metadato"
+    # porque la columna de nombre literal viene vacía), no hay que
+    # recrearle encima el mapeo "directo" de la columna homónima -quedarían
+    # dos mapeos para el mismo campo y el último en procesarse pisa al otro
+    # con el valor vacío original-.
+    # Se incluye `tipo_cobertura_id`/`orden_dominancia`/`fuente_externa_id` en
+    # la clave porque varias columnas distintas comparten a propósito el
+    # mismo modelo+campo -cobertura_IPCC/CLC/… -> `ValorClasificacionTipo.valor`,
+    # distintas por `tipo_cobertura`-, porc_cobertura_vegetal_primaria/
+    # secundaria/terciaria -> `CoberturaManual.porcentaje`, distintas por
+    # `orden_dominancia`-, o distancia_drenaje/fuego/pastoreo/cultivo ->
+    # `ExposicionExterna.distancia_m`, distintas por `fuente_externa`- y SÍ
+    # deben convivir -son mapeos separados, no un conflicto-.
     existentes = {
-        (m.hoja, m.columna_origen, m.modelo_destino, m.campo_destino)
+        (m.hoja, m.modelo_destino, m.campo_destino, m.tipo_cobertura_id, m.orden_dominancia, m.fuente_externa_id)
         for m in carga.mapeos.all()
     }
     nuevos = []
     for hoja, info in sugerencias.items():
         for m in info["mapeos"]:
-            if (hoja, m["columna_origen"], m["modelo_destino"], m["campo_destino"]) in existentes:
+            tipo_cobertura_id = m.get("tipo_cobertura_id")
+            orden_dominancia = m.get("orden_dominancia") or ""
+            fuente_externa_id = m.get("fuente_externa_id")
+            if (
+                hoja, m["modelo_destino"], m["campo_destino"], tipo_cobertura_id, orden_dominancia, fuente_externa_id,
+            ) in existentes:
                 continue
             default_catalogo = _DEFAULTS_CAMPOS_CATALOGO_BRONCE.get((m["modelo_destino"], m["campo_destino"]))
             nuevos.append(MapeoColumna(
@@ -5453,6 +5750,9 @@ def _crear_mapeos_automaticos_bronce(carga):
                 modelo_destino=m["modelo_destino"],
                 campo_destino=m["campo_destino"],
                 transformacion=m["transformacion"],
+                tipo_cobertura_id=tipo_cobertura_id,
+                orden_dominancia=orden_dominancia,
+                fuente_externa_id=fuente_externa_id,
                 estrategia_nulos="manual" if default_catalogo else "dejar_null",
                 valor_relleno_manual=default_catalogo or "",
             ))
@@ -5475,17 +5775,33 @@ def _escribir_errores_en_celdas(carga, resultados_por_hoja):
     `listar_bronce`-: contar celdas con error agregando sobre `CeldaBronce`
     en cada página de la vista tipo Excel escaneaba todas las celdas de la
     hoja (sin paginar) en cada request; acá ya se recorrieron una vez al
-    escribirlos, así que cachear el conteo evita esa query repetida."""
-    CeldaBronce.objects.filter(fila__carga=carga).update(error=None)
+    escribirlos, así que cachear el conteo evita esa query repetida.
+
+    `.only(...)` en ambas queries de abajo -se necesitan los objetos (no
+    `.values()`) para poder mutar `celda.error` y `bulk_update` después-, pero
+    sin traer `valor`/`editado`/timestamps por cable: contra la RDS remota
+    (ver docker-compose.yml de `backend/`), esta función era justo la que
+    aparecía en el traceback de `WORKER TIMEOUT` -30s+ transfiriendo cada
+    celda completa de toda la carga en cada corrección-.
+
+    Igual trato para `resultado["advertencias"]` (ver `_validar_columna`,
+    `MapeoColumna.estrategia_invalido='aceptar'`): se escriben en
+    `celda.advertencia`, NO en `celda.error` -no deben bloquear la fila en
+    `_actualizar_estados_filas_bronce`, que solo mira `error`-."""
+    CeldaBronce.objects.filter(fila__carga=carga).update(error=None, advertencia=None)
 
     celdas_por_clave = {}
-    for fila in FilaBronce.objects.filter(carga=carga).prefetch_related("celdas"):
+    filas_prefetch = FilaBronce.objects.filter(carga=carga).only("id", "hoja", "fila_idx").prefetch_related(
+        models.Prefetch("celdas", queryset=CeldaBronce.objects.only("id", "fila_id", "columna"))
+    )
+    for fila in filas_prefetch:
         for celda in fila.celdas.all():
             celdas_por_clave[(fila.hoja, fila.fila_idx, celda.columna)] = celda
 
     hojas_bloqueadas = set()
-    celdas_a_actualizar = []
+    celdas_a_actualizar = set()
     conteo_errores_por_hoja = defaultdict(lambda: defaultdict(int))
+    conteo_advertencias_por_hoja = defaultdict(lambda: defaultdict(int))
     for hoja, resultados in resultados_por_hoja.items():
         for resultado in resultados:
             if "advertencia" in resultado:
@@ -5498,20 +5814,30 @@ def _escribir_errores_en_celdas(carga, resultados_por_hoja):
                 if celda is None:
                     continue
                 celda.error = error["mensaje"]
-                celdas_a_actualizar.append(celda)
+                celdas_a_actualizar.add(celda)
                 conteo_errores_por_hoja[hoja][resultado["columna"]] += 1
+            for advertencia in resultado.get("advertencias", []):
+                if advertencia["fila"] is None:
+                    continue
+                celda = celdas_por_clave.get((hoja, advertencia["fila"] - 2, resultado["columna"]))
+                if celda is None:
+                    continue
+                celda.advertencia = advertencia["mensaje"]
+                celdas_a_actualizar.add(celda)
+                conteo_advertencias_por_hoja[hoja][resultado["columna"]] += 1
     if celdas_a_actualizar:
-        CeldaBronce.objects.bulk_update(celdas_a_actualizar, ["error"])
+        CeldaBronce.objects.bulk_update(celdas_a_actualizar, ["error", "advertencia"])
 
-    # El `.update(error=None)` de arriba es carga-wide, así que hay que
-    # refrescar el cache de TODAS las hojas de la carga -no solo las que
-    # tuvieron error esta vez-, para que una hoja que quedó limpia no se
-    # quede con un conteo viejo.
+    # El `.update(error=None, advertencia=None)` de arriba es carga-wide, así
+    # que hay que refrescar el cache de TODAS las hojas de la carga -no solo
+    # las que tuvieron error/advertencia esta vez-, para que una hoja que
+    # quedó limpia no se quede con un conteo viejo.
     hojas_actualizadas = dict(carga.hojas or {})
     for hoja_nombre, meta in hojas_actualizadas.items():
         hojas_actualizadas[hoja_nombre] = {
             **meta,
             "errores_por_columna": dict(conteo_errores_por_hoja.get(hoja_nombre, {})),
+            "advertencias_por_columna": dict(conteo_advertencias_por_hoja.get(hoja_nombre, {})),
         }
     carga.hojas = hojas_actualizadas
     carga.save(update_fields=["hojas"])
@@ -5660,6 +5986,17 @@ def _validar_y_promover_bronce(carga):
     validas = _actualizar_estados_filas_bronce(carga, hojas_bloqueadas)
     pks_por_modelo = _promover_filas_bronce(carga, mapeos, dfs_por_hoja, validas)
 
+    # Ojo: NO reusar acá el cierre del flujo clásico (`carga.estado =
+    # "importado"` / `fuente.estado = "completo"`, ver
+    # `_ejecutar_importacion_async`) -eso haría que la fuente se trate igual
+    # que una carga clásica terminada (ícono 📊 → /etl/datos), pero "bronce
+    # 100% promovido" todavía NO es lo mismo que "completo": falta el paso
+    # (futuro, sin construir) de promoción a la capa "silver". Mientras tanto
+    # esto se queda solo como una señal de lectura (ver
+    # `carga_bronce_completa_id` en serializers.py) para que la fuente
+    # muestre un badge propio "Bronce completo" en vez de quedar en
+    # "iniciar carga" ni saltar a "completo".
+
     return {
         "ok": True,
         "hojas_bloqueadas": sorted(hojas_bloqueadas),
@@ -5776,7 +6113,10 @@ def listar_bronce(request, fuente_id, carga_id):
 
     filas_json = []
     for fila in pagina:
-        celdas_por_columna = {celda.columna: {"valor": celda.valor, "error": celda.error} for celda in fila.celdas.all()}
+        celdas_por_columna = {
+            celda.columna: {"valor": celda.valor, "error": celda.error, "advertencia": celda.advertencia}
+            for celda in fila.celdas.all()
+        }
         celdas_ordenadas = {col: celdas_por_columna[col] for col in orden_columnas if col in celdas_por_columna}
         for col, celda in celdas_por_columna.items():
             celdas_ordenadas.setdefault(col, celda)
@@ -5788,6 +6128,7 @@ def listar_bronce(request, fuente_id, carga_id):
         # reagregar todas las celdas de la hoja (sin paginar) en cada
         # página/filtro de la vista tipo Excel-.
         errores_por_columna = meta_hoja["errores_por_columna"]
+        advertencias_por_columna = meta_hoja.get("advertencias_por_columna", {})
     else:
         # Compatibilidad con cargas procesadas antes de este cache: recalcula
         # de la forma anterior, más costosa, solo para esas cargas viejas.
@@ -5797,11 +6138,48 @@ def listar_bronce(request, fuente_id, carga_id):
             .annotate(total=models.Count("id", distinct=True))
         )
         errores_por_columna = {c["columna"]: c["total"] for c in columnas_con_error}
+        columnas_con_advertencia = (
+            CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, advertencia__isnull=False)
+            .values("columna")
+            .annotate(total=models.Count("id", distinct=True))
+        )
+        advertencias_por_columna = {c["columna"]: c["total"] for c in columnas_con_advertencia}
 
+    mapeos_hoja = list(carga.mapeos.filter(hoja=hoja).exclude(modelo_destino=""))
     mapeadas = {
-        m.columna_origen: {"modelo_destino": m.modelo_destino, "campo_destino": m.campo_destino}
-        for m in carga.mapeos.filter(hoja=hoja).exclude(modelo_destino="")
+        m.columna_origen: {
+            "modelo_destino": m.modelo_destino, "campo_destino": m.campo_destino,
+            "estrategia_invalido": m.estrategia_invalido,
+        }
+        for m in mapeos_hoja
     }
+
+    # Una columna con match 1:1 exacto contra la plantilla puede no tener su
+    # propio `MapeoColumna` si ese campo destino ya está cubierto por OTRA
+    # columna (ej. un regex armado a mano en CorregirMasivoModal.tsx que
+    # extrae el valor de "codigo_metadato" porque la columna homónima viene
+    # vacía -ver `_crear_mapeos_automaticos_bronce`-). Sin esto, la vista
+    # tipo Excel la mostraría como "sin mapear" con el selector manual
+    # (pensado para columnas SIN match contra la plantilla), lo cual es
+    # engañoso: si es carga por plantilla, el campo ya tiene dueño, solo que
+    # no es esta columna.
+    campos_cubiertos = {
+        (m.modelo_destino, m.campo_destino, m.tipo_cobertura_id, m.orden_dominancia, m.fuente_externa_id)
+        for m in mapeos_hoja
+    }
+    sugerencias_hoja = _sugerir_mapeos_columnas_bronce(carga).get(hoja, {})
+    for s in sugerencias_hoja.get("mapeos", []):
+        if s["columna_origen"] in mapeadas:
+            continue
+        clave_cubierta = (
+            s["modelo_destino"], s["campo_destino"], s.get("tipo_cobertura_id"), s.get("orden_dominancia") or "",
+            s.get("fuente_externa_id"),
+        )
+        if clave_cubierta in campos_cubiertos:
+            mapeadas[s["columna_origen"]] = {
+                "modelo_destino": s["modelo_destino"], "campo_destino": s["campo_destino"],
+                "estrategia_invalido": None,
+            }
 
     return JsonResponse({
         "hoja": hoja,
@@ -5810,6 +6188,7 @@ def listar_bronce(request, fuente_id, carga_id):
         "limit": limit,
         "filas": filas_json,
         "errores_por_columna": errores_por_columna,
+        "advertencias_por_columna": advertencias_por_columna,
         "columnas_mapeadas": mapeadas,
     }, json_dumps_params={"ensure_ascii": False})
 
@@ -6009,11 +6388,23 @@ def valores_invalidos_columna_bronce(request, fuente_id, carga_id):
     # `NULL` y `''` se ven igual en pantalla ("(vacío)") pero SQL los agrupa
     # como valores distintos -se normalizan a '' antes de agrupar para que no
     # aparezcan como dos grupos separados en el modal de corrección masiva.
+    # Incluye tanto `error` (bloqueante) como `advertencia` (no bloqueante,
+    # ver MapeoColumna.estrategia_invalido='aceptar') para que el modal siga
+    # mostrando -y permitiendo corregir- los valores fuera de catálogo que ya
+    # se aceptaron, aunque no bloqueen más la fila.
     conteos = (
-        CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, columna=columna, error__isnull=False)
+        CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, columna=columna)
+        .filter(models.Q(error__isnull=False) | models.Q(advertencia__isnull=False))
         .annotate(valor_norm=Coalesce("valor", models.Value(""), output_field=models.TextField()))
         .values("valor_norm")
-        .annotate(total=models.Count("id"), mensaje=models.Max("error"))
+        .annotate(
+            total=models.Count("id"),
+            mensaje=models.Max("error"),
+            mensaje_advertencia=models.Max("advertencia"),
+            bloqueante=models.Max(
+                models.Case(models.When(error__isnull=False, then=1), default=0, output_field=models.IntegerField())
+            ),
+        )
         .order_by("-total")
     )
     return JsonResponse(
@@ -6022,7 +6413,8 @@ def valores_invalidos_columna_bronce(request, fuente_id, carga_id):
                 {
                     "valor": c["valor_norm"],
                     "total": c["total"],
-                    "mensaje": c["mensaje"],
+                    "mensaje": c["mensaje"] or c["mensaje_advertencia"],
+                    "bloqueante": bool(c["bloqueante"]),
                     "sugerencia": _sugerir_valor_catalogo(c["valor_norm"], opciones_catalogo),
                 }
                 for c in conteos
@@ -6058,7 +6450,12 @@ def corregir_columna_bronce_masivo(request, fuente_id, carga_id):
     if not hoja or not columna or valor_nuevo is None:
         return JsonResponse({"error": "Faltan 'hoja', 'columna' o 'valor_nuevo'."}, status=400)
 
-    celdas = CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, columna=columna, error__isnull=False)
+    # Alcanza tanto `error` (bloqueante) como `advertencia` (no bloqueante,
+    # valor fuera de catálogo ya aceptado vía `estrategia_invalido`): el
+    # modal de corrección masiva deja corregir ambos por igual.
+    celdas = CeldaBronce.objects.filter(fila__carga=carga, fila__hoja=hoja, columna=columna).filter(
+        models.Q(error__isnull=False) | models.Q(advertencia__isnull=False)
+    )
     if valor_anterior:
         celdas = celdas.filter(valor=valor_anterior)
     else:
@@ -6066,8 +6463,15 @@ def corregir_columna_bronce_masivo(request, fuente_id, carga_id):
         # `valores_invalidos_columna_bronce`-, así que la corrección debe
         # alcanzar ambos, no solo las celdas con '' literal.
         celdas = celdas.filter(models.Q(valor__isnull=True) | models.Q(valor=""))
-    total = celdas.update(valor=str(valor_nuevo), error=None, editado=True)
-    resultado = _validar_y_promover_bronce(carga)
+    # Atómico junto con `_validar_y_promover_bronce` -esta última recalcula y
+    # cachea `errores_por_columna` (ver `_escribir_errores_en_celdas`), que es
+    # lo que alimenta la card "⚠ Validación N" de BronceTable.tsx-: sin la
+    # transacción, una excepción a mitad de camino podía dejar las celdas ya
+    # corregidas pero el caché del conteo desactualizado (card con errores
+    # viejos aunque la celda ya no los tenga).
+    with transaction.atomic():
+        total = celdas.update(valor=str(valor_nuevo), error=None, advertencia=None, editado=True)
+        resultado = _validar_y_promover_bronce(carga)
     return JsonResponse(
         {"ok": True, "total_corregidas": total, "resumen": resultado}, json_dumps_params={"ensure_ascii": False},
     )
@@ -6124,6 +6528,47 @@ def remapear_columna_regex_bronce(request, fuente_id, carga_id):
 
 @csrf_exempt
 @requiere_nivel("reportador")
+def cambiar_estrategia_invalido_columna_bronce(request, fuente_id, carga_id):
+    """Cambia `MapeoColumna.estrategia_invalido` ('bloquear'/'aceptar') de la
+    columna indicada -ver el campo en `app/models/datos.py` y la rama
+    `fuera_de_vocabulario` de `_validar_columna`- y revalida/promueve toda la
+    carga, igual patrón que `corregir_columna_bronce_masivo`: con 'aceptar',
+    las filas con un valor fuera de catálogo en esta columna dejan de
+    bloquearse (pasan de `celda.error` a `celda.advertencia`) y se promueven
+    con el valor crudo tal cual vino del archivo."""
+    if request.method != "PATCH":
+        return JsonResponse({"error": "Método no permitido"}, status=405)
+    try:
+        carga = CargaArchivo.objects.get(pk=carga_id, fuente_id=fuente_id)
+    except CargaArchivo.DoesNotExist:
+        return JsonResponse({"error": "Carga no encontrada"}, status=404)
+
+    try:
+        body = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    hoja = (body.get("hoja") or "").strip()
+    columna = (body.get("columna") or "").strip()
+    estrategia_invalido = (body.get("estrategia_invalido") or "").strip()
+    if not hoja or not columna:
+        return JsonResponse({"error": "Faltan 'hoja' o 'columna'."}, status=400)
+    if estrategia_invalido not in dict(MapeoColumna.ESTRATEGIA_INVALIDO_CHOICES):
+        return JsonResponse({"error": f"estrategia_invalido inválido: {estrategia_invalido!r}"}, status=400)
+
+    actualizados = carga.mapeos.filter(hoja=hoja, columna_origen=columna).update(
+        estrategia_invalido=estrategia_invalido,
+    )
+    if not actualizados:
+        return JsonResponse({"error": f'La columna "{columna}" no tiene un mapeo guardado todavía.'}, status=404)
+
+    with transaction.atomic():
+        resultado = _validar_y_promover_bronce(carga)
+    return JsonResponse({"ok": True, "resumen": resultado}, json_dumps_params={"ensure_ascii": False})
+
+
+@csrf_exempt
+@requiere_nivel("reportador")
 def editar_celda_bronce(request, fuente_id, carga_id):
     """Corrige el valor de UNA celda bronce (`{hoja, fila_idx, columna,
     valor}`), limpia su error, y re-corre validación/promoción de bronce
@@ -6162,20 +6607,24 @@ def editar_celda_bronce(request, fuente_id, carga_id):
     except (FilaBronce.DoesNotExist, ValueError, TypeError):
         return JsonResponse({"error": "Fila bronce no encontrada."}, status=404)
 
-    celda, _creada = CeldaBronce.objects.get_or_create(fila=fila, columna=columna)
-    celda.valor = None if valor is None else str(valor)
-    celda.error = None
-    celda.editado = True
-    celda.save(update_fields=["valor", "error", "editado"])
+    # Atómico junto con `_validar_y_promover_bronce` -mismo criterio que
+    # `corregir_columna_bronce_masivo`, ver comentario ahí-.
+    with transaction.atomic():
+        celda, _creada = CeldaBronce.objects.get_or_create(fila=fila, columna=columna)
+        celda.valor = None if valor is None else str(valor)
+        celda.error = None
+        celda.advertencia = None
+        celda.editado = True
+        celda.save(update_fields=["valor", "error", "advertencia", "editado"])
 
-    resultado = _validar_y_promover_bronce(carga)
+        resultado = _validar_y_promover_bronce(carga)
     fila.refresh_from_db()
     return JsonResponse({
         "ok": True,
         "fila": {
             "fila_idx": fila.fila_idx,
             "estado": fila.estado,
-            "celdas": {c.columna: {"valor": c.valor, "error": c.error} for c in fila.celdas.all()},
+            "celdas": {c.columna: {"valor": c.valor, "error": c.error, "advertencia": c.advertencia} for c in fila.celdas.all()},
         },
         "resumen": resultado,
     }, json_dumps_params={"ensure_ascii": False})
