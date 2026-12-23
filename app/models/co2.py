@@ -233,7 +233,10 @@ class SubmuestraGEI(TimestampedModel):
         "número de toma", null=True, blank=True,
         help_text="Número de orden de la toma dentro de la muestra (ej. 1 de ~4 tomas sucesivas).",
     )
-    fecha = models.DateField("fecha de la toma", null=True, blank=True, help_text="Fecha en la que se realizó esta toma.")
+    fecha = models.DateField(
+        "fecha de la toma", null=True, blank=True, db_index=True,
+        help_text="Fecha en la que se realizó esta toma.",
+    )
     hora = models.TimeField("hora de la toma", null=True, blank=True, help_text="Hora en la que se realizó esta toma.")
     momento = models.CharField(
         "momento", max_length=10, choices=MOMENTO_CHOICES, blank=True,

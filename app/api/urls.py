@@ -5,14 +5,19 @@ from app.api.auth.views import ForgotPasswordView, LoginView, LogoutView, MeView
 from app.api.dashboard.views import DashboardView, DataModelView, VisualizerView, chart_data
 from app.api.datos.views import FuenteDatosViewSet, fuentes_datos_api
 from app.api.etl.views import (
-    archivo_fuente, campos_destino, datos_carga, datos_proyecto, editar_celda_bronce, estado_importacion,
-    exportar_bronce, exportar_carga, exportar_proyecto, fk_choices_view, importar_carga, importar_torre,
-    listar_bronce, mapeo_automatico, mapeo_carga, plantilla_detalle, plantilla_vacia, previsualizar_carga,
-    procesar_bronce, regex_sugerido, upload_archivo, validar_carga, valores_columna_bronce, verificar_existencia,
+    archivo_fuente, campos_destino, corregir_columna_bronce_masivo, datos_carga, datos_proyecto,
+    editar_celda_bronce, estado_importacion, exportar_bronce, exportar_carga, exportar_proyecto, fk_choices_view,
+    importar_carga, importar_torre, listar_bronce, mapeo_automatico, mapeo_carga, plantilla_detalle,
+    plantilla_vacia, previsualizar_carga, procesar_bronce, regex_sugerido, remapear_columna_regex_bronce,
+    puntos_geograficos_bronce, upload_archivo, validar_carga, valores_columna_bronce,
+    valores_invalidos_columna_bronce, verificar_existencia,
 )
-from app.api.geo.views import resumen_categorico, resumen_geografico, series_co2, sitios_geojson, tendencia_instalacion
+from app.api.geo.views import (
+    resumen_categorico, resumen_geografico, series_co2, series_torre, sitios_geojson, tendencia_instalacion,
+)
 from app.api.ia_carga.views import columnas_carga_ia, confirmar_mapeo_ia, iniciar_carga_ia
 from app.api.institucion.views import InstitucionViewSet
+from app.api.panel.views import PanelSeguimientoView
 from app.api.proyecto.views import ProyectoViewSet
 from app.api.reglas.views import (
     aplicar_regla_autollenado, deshacer_lote_autollenado, detalle_regla_autollenado,
@@ -22,7 +27,9 @@ from app.api.reportador.views import ReportadorViewSet
 from app.api.reportes.views import (
     biomasa_por_taxon, biomasa_produccion, cos_por_profundidad, mom_tendencia,
 )
-from app.api.usuario.views import RolUsuarioViewSet, SolicitudNivelViewSet, UsuarioViewSet
+from app.api.usuario.views import (
+    RolUsuarioViewSet, SolicitudAccesoFuenteDatosViewSet, SolicitudNivelViewSet, UsuarioViewSet,
+)
 
 router = DefaultRouter()
 router.register("api/fuentes-datos-crud", FuenteDatosViewSet, basename="fuentes-datos-crud")
@@ -30,6 +37,9 @@ router.register("api/proyectos", ProyectoViewSet, basename="proyectos")
 router.register("api/usuarios", UsuarioViewSet, basename="usuarios")
 router.register("api/roles-usuario", RolUsuarioViewSet, basename="roles-usuario")
 router.register("api/solicitudes-nivel", SolicitudNivelViewSet, basename="solicitudes-nivel")
+router.register(
+    "api/solicitudes-acceso-fuente", SolicitudAccesoFuenteDatosViewSet, basename="solicitudes-acceso-fuente",
+)
 router.register("api/responsables", ReportadorViewSet, basename="responsables")
 router.register("api/instituciones", InstitucionViewSet, basename="instituciones")
 
@@ -44,6 +54,7 @@ urlpatterns = [
     path("api/auth/me/", MeView.as_view(), name="auth-me"),
     path("api/auth/forgot-password/", ForgotPasswordView.as_view(), name="auth-forgot-password"),
     path("api/auth/reset-password/", ResetPasswordView.as_view(), name="auth-reset-password"),
+    path("api/panel-seguimiento/", PanelSeguimientoView.as_view(), name="panel-seguimiento"),
     path("api/fuentes-datos/", fuentes_datos_api, name="fuentes-datos-api"),
     path("api/fuentes-datos/crear/", FuenteDatosViewSet.as_view({"post": "create"}), name="fuentes-datos-crear"),
     path("api/fuentes-datos/<int:fuente_id>/upload/", upload_archivo, name="fuentes-datos-upload"),
@@ -69,6 +80,10 @@ urlpatterns = [
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/procesar/", procesar_bronce, name="procesar-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/celda/", editar_celda_bronce, name="editar-celda-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/valores-columna/", valores_columna_bronce, name="valores-columna-bronce"),
+    path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/puntos-geograficos/", puntos_geograficos_bronce, name="puntos-geograficos-bronce"),
+    path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/valores-invalidos/", valores_invalidos_columna_bronce, name="valores-invalidos-columna-bronce"),
+    path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/corregir-masivo/", corregir_columna_bronce_masivo, name="corregir-columna-bronce-masivo"),
+    path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/columna/remapear-regex/", remapear_columna_regex_bronce, name="remapear-columna-regex-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/exportar/", exportar_bronce, name="exportar-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/bronce/", listar_bronce, name="listar-bronce"),
     path("api/fuentes-datos/<int:fuente_id>/carga/<int:carga_id>/datos/", datos_carga, name="datos-carga"),
@@ -83,6 +98,7 @@ urlpatterns = [
     path("api/reglas-autollenado/lotes/<uuid:lote_id>/deshacer/", deshacer_lote_autollenado, name="reglas-autollenado-deshacer"),
     path("api/geo/sitios/", sitios_geojson, name="geo-sitios"),
     path("api/geo/series/", series_co2, name="geo-series"),
+    path("api/geo/series-torre/", series_torre, name="geo-series-torre"),
     path("api/geo/resumen/", resumen_geografico, name="geo-resumen"),
     path("api/geo/resumen-categorico/", resumen_categorico, name="geo-resumen-categorico"),
     path("api/geo/tendencia-instalacion/", tendencia_instalacion, name="geo-tendencia-instalacion"),

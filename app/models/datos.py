@@ -28,13 +28,16 @@ class Usuario(TimestampedModel):
     # Jerarquía en cascada: cada nivel incluye todo lo que puede hacer el
     # anterior. ciudadano = igual que un visitante sin cuenta (solo lectura
     # pública); investigador = además puede descargar datos; reportador =
-    # además puede subir datos; admin = acceso total.
-    NIVELES_ACCESO = ("ciudadano", "investigador", "reportador", "admin")
+    # además puede subir datos; admin = gestiona datos y usuarios de su
+    # propia institución (ver `puede_gestionar_fuente`); super_admin =
+    # acceso total, sin límite de institución.
+    NIVELES_ACCESO = ("ciudadano", "investigador", "reportador", "admin", "super_admin")
     NIVEL_CHOICES = [
         ("ciudadano", "Ciudadano"),
         ("investigador", "Investigador"),
         ("reportador", "Reportador"),
         ("admin", "Administrador"),
+        ("super_admin", "Super administrador"),
     ]
 
     nombre = models.CharField("nombre", max_length=255)
@@ -72,6 +75,22 @@ class Usuario(TimestampedModel):
     def tiene_nivel(self, minimo):
         """True si este usuario tiene al menos el nivel `minimo` en la cascada."""
         return self.NIVELES_ACCESO.index(self.nivel) >= self.NIVELES_ACCESO.index(minimo)
+
+    def puede_gestionar_fuente(self, fuente):
+        """True si este usuario puede editar/eliminar esta `FuenteDatos` puntual.
+
+        super_admin: siempre. admin: si la fuente es de su propia
+        institución, o si tiene un `PermisoFuenteDatos` otorgado sobre ella.
+        Por debajo de `admin` no aplica scope por institución (se maneja con
+        `tiene_nivel`, igual que hoy).
+        """
+        if self.tiene_nivel("super_admin"):
+            return True
+        if not self.tiene_nivel("admin"):
+            return True
+        if fuente.institucion_id and fuente.institucion_id == self.institucion_id:
+            return True
+        return self.permisos_fuentes_datos.filter(fuente_datos=fuente).exists()
 
 
 class PasswordResetToken(TimestampedModel):
@@ -180,6 +199,11 @@ class FuenteDatos(TimestampedModel):
         "app.Institucion", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="fuentes_datos", verbose_name="entidad",
     )
+    revisor = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="fuentes_revisadas", verbose_name="revisor asignado",
+        help_text="Usuario a cargo de revisar/validar los datos subidos a esta fuente.",
+    )
 
     nombre = models.CharField("nombre", max_length=255)
     descripcion = models.TextField("descripción", blank=True)
@@ -199,6 +223,103 @@ class FuenteDatos(TimestampedModel):
 
     def __str__(self):
         return f"{self.nombre} ({self.get_tipo_display()})"
+
+
+class HistorialFuenteDatos(TimestampedModel):
+    """Bitácora de cambios administrativos sobre una `FuenteDatos` (pestaña "Administración").
+
+    No reemplaza el detalle fila-por-fila de `FilaBronce`/`CeldaBronce` (eso
+    ya es consultable en la vista tipo Excel); registra eventos de más alto
+    nivel: cambio de revisor, de estado de la fuente, importación de una
+    carga, etc.
+    """
+
+    fuente_datos = models.ForeignKey(
+        FuenteDatos, on_delete=models.CASCADE, related_name="historial", verbose_name="fuente de datos",
+    )
+    usuario = models.ForeignKey(
+        Usuario, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="acciones_sobre_fuentes", verbose_name="usuario que hizo el cambio",
+    )
+    accion = models.CharField("acción", max_length=255)
+    detalle = models.TextField("detalle", blank=True)
+
+    class Meta:
+        verbose_name = "historial de fuente de datos"
+        verbose_name_plural = "historial de fuentes de datos"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.fuente_datos.nombre} — {self.accion} ({self.created_at:%Y-%m-%d %H:%M})"
+
+
+class PermisoFuenteDatos(TimestampedModel):
+    """Permiso otorgado a un admin para gestionar una `FuenteDatos` que no es de su institución.
+
+    Se crea al aprobar una `SolicitudAccesoFuenteDatos`. Persistente (no es
+    de un solo uso) hasta que se borre explícitamente.
+    """
+
+    ROL_CHOICES = [("editor", "Editor")]
+
+    usuario = models.ForeignKey(
+        Usuario, on_delete=models.CASCADE, related_name="permisos_fuentes_datos", verbose_name="usuario",
+    )
+    fuente_datos = models.ForeignKey(
+        FuenteDatos, on_delete=models.CASCADE, related_name="permisos_otorgados", verbose_name="fuente de datos",
+    )
+    rol = models.CharField("rol", max_length=20, choices=ROL_CHOICES, default="editor")
+
+    class Meta:
+        verbose_name = "permiso sobre fuente de datos"
+        verbose_name_plural = "permisos sobre fuentes de datos"
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["usuario", "fuente_datos"], name="unico_permiso_usuario_fuente"),
+        ]
+
+    def __str__(self):
+        return f"{self.usuario.nombre} → {self.fuente_datos.nombre} ({self.rol})"
+
+
+class SolicitudAccesoFuenteDatos(TimestampedModel):
+    """Pedido de un admin para ser editor de una `FuenteDatos` que pertenece a otra institución.
+
+    La resuelve el admin de la institución dueña de la fuente, o un
+    super_admin. Aprobarla crea el `PermisoFuenteDatos` correspondiente;
+    rechazarla solo cambia el estado.
+    """
+
+    ESTADO_CHOICES = [
+        ("pendiente", "Pendiente"),
+        ("aprobada", "Aprobada"),
+        ("rechazada", "Rechazada"),
+    ]
+
+    solicitante = models.ForeignKey(
+        Usuario, on_delete=models.CASCADE, related_name="solicitudes_acceso_fuente", verbose_name="solicitante",
+    )
+    fuente_datos = models.ForeignKey(
+        FuenteDatos, on_delete=models.CASCADE, related_name="solicitudes_acceso", verbose_name="fuente de datos",
+    )
+    motivo = models.TextField("motivo", blank=True)
+    estado = models.CharField("estado", max_length=20, choices=ESTADO_CHOICES, default="pendiente")
+    resuelta_por = models.ForeignKey(
+        Usuario,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="solicitudes_acceso_resueltas",
+        verbose_name="resuelta por",
+    )
+
+    class Meta:
+        verbose_name = "solicitud de acceso a fuente de datos"
+        verbose_name_plural = "solicitudes de acceso a fuentes de datos"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.solicitante.nombre} → {self.fuente_datos.nombre} ({self.estado})"
 
 
 class CargaArchivo(TimestampedModel):
@@ -339,6 +460,13 @@ class MapeoColumna(TimestampedModel):
         help_text="Expresión regular aplicada al valor de origen cuando la transformación es 'regex'. Si tiene un "
                    "grupo de captura se usa ese grupo; si no, se usa la coincidencia completa. Sin coincidencia, "
                    "el valor queda vacío. Ej: '^SWAMP_CO2_(.+?)_\\d+$' sobre 'SWAMP_CO2_S1_old_3' da 'S1_old'.",
+    )
+    regex_patrones_alternativos = models.JSONField(
+        "patrones regex alternativos", default=list, blank=True,
+        help_text="Lista de patrones regex adicionales, probados en orden cuando `regex_patron` no matchea un "
+                   "valor. Cubre convenciones de nombres inconsistentes dentro de la misma columna origen (ej. "
+                   "un subconjunto de códigos con menos segmentos que el resto). Mismo criterio de grupo de "
+                   "captura que `regex_patron`.",
     )
     factor_escala = models.DecimalField(
         "factor de escala", max_digits=20, decimal_places=10, null=True, blank=True,

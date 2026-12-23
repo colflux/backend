@@ -31,6 +31,7 @@ Backend Django (`colflux`, app `app`) para inventariar y visualizar datos de flu
 
 - `GET /api/geo/sitios/` — GeoJSON de sitios con resumen de mediciones embebido.
 - `GET /api/geo/series/` — lecturas crudas (`SubmuestraGEI`), filtros: `gas`, `anio`, `desde`, `hasta`, `sitio`, `proyecto`, `municipio`, `departamento`, `region`.
+- `GET /api/geo/series-torre/` — lecturas crudas de una variable de torre EC (`SubMuestraTorre`), análogo a `series/` pero para torre. `variable` es obligatorio (ej. `co2_flux`); filtros opcionales `sitio`, `desde`, `hasta`. Usado por el gráfico de tendencia reciente (últimos 3 meses) en el panel de detalle de sitio del frontend.
 - `GET /api/geo/resumen/?nivel=departamento|municipio|region|sitio` — agregado (conteo/promedio/min/max/última medición) por nivel geográfico, mismos filtros que `series`. `region` no tiene geometría propia: sale con `geometry=null` y una lista `departamentos` para que el cliente dibuje/resalte los departamentos que la componen.
 
 ## Modelo de mediciones (`app/models/co2.py`)

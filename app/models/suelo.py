@@ -69,7 +69,7 @@ class SubmuestraSuelo(TimestampedModel):
         UnidadMuestreo, on_delete=models.PROTECT, related_name="submuestras_suelo",
         verbose_name="unidad de muestreo",
     )
-    fecha = models.DateField("fecha", null=True, blank=True, help_text="Fecha en la que se realizó la toma.")
+    fecha = models.DateField("fecha", null=True, blank=True, db_index=True, help_text="Fecha en la que se realizó la toma.")
     hora = models.TimeField("hora", null=True, blank=True, help_text="Hora en la que se realizó la toma.")
     barreno_vol = models.CharField(
         "barreno / volumen", max_length=80, blank=True,

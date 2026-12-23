@@ -4401,6 +4401,12 @@
           ],
           "datos_semilla": [
             {
+              "id": 16,
+              "modelo": "EGM_4",
+              "serial": "",
+              "descripcion": ""
+            },
+            {
               "id": 1,
               "modelo": "EGM-4",
               "serial": "",
@@ -4419,6 +4425,24 @@
               "descripcion": ""
             },
             {
+              "id": 17,
+              "modelo": "licor",
+              "serial": "",
+              "descripcion": ""
+            },
+            {
+              "id": 14,
+              "modelo": "Licor",
+              "serial": "",
+              "descripcion": ""
+            },
+            {
+              "id": 15,
+              "modelo": "Licor ",
+              "serial": "",
+              "descripcion": ""
+            },
+            {
               "id": 4,
               "modelo": "Licor 7810",
               "serial": "",
@@ -4427,6 +4451,12 @@
             {
               "id": 6,
               "modelo": "LICOR 8100",
+              "serial": "",
+              "descripcion": ""
+            },
+            {
+              "id": 18,
+              "modelo": "picarro",
               "serial": "",
               "descripcion": ""
             },
@@ -5413,6 +5443,10 @@
                 {
                   "valor": "admin",
                   "etiqueta": "Administrador"
+                },
+                {
+                  "valor": "super_admin",
+                  "etiqueta": "Super administrador"
                 }
               ],
               "es_fk": false,
@@ -5473,7 +5507,7 @@
           "verbose_name": "fuente de datos",
           "verbose_name_plural": "fuentes de datos",
           "descripcion": "Fuente de datos reportada a un proyecto (archivo Excel/CSV, shapefile, API, …) y su estado de procesamiento.",
-          "total_campos": 11,
+          "total_campos": 12,
           "campos": [
             {
               "nombre": "proyecto",
@@ -5513,6 +5547,19 @@
               "choices": [],
               "es_fk": true,
               "modelo_fk": "Institucion"
+            },
+            {
+              "nombre": "revisor",
+              "verbose_name": "revisor asignado",
+              "help_text": "Usuario a cargo de revisar/validar los datos subidos a esta fuente.",
+              "tipo": "FK (relación)",
+              "tipo_raw": "ForeignKey",
+              "requerido": false,
+              "automatico": false,
+              "max_length": null,
+              "choices": [],
+              "es_fk": true,
+              "modelo_fk": "Usuario"
             },
             {
               "nombre": "nombre",
@@ -5935,7 +5982,7 @@
           "verbose_name": "mapeo de columna",
           "verbose_name_plural": "mapeos de columnas",
           "descripcion": "Mapeo de una columna del archivo cargado hacia un campo del modelo destino, con su transformación.",
-          "total_campos": 15,
+          "total_campos": 16,
           "campos": [
             {
               "nombre": "carga",
@@ -6096,6 +6143,19 @@
               "requerido": false,
               "automatico": false,
               "max_length": 255,
+              "choices": [],
+              "es_fk": false,
+              "modelo_fk": null
+            },
+            {
+              "nombre": "regex_patrones_alternativos",
+              "verbose_name": "patrones regex alternativos",
+              "help_text": "Lista de patrones regex adicionales, probados en orden cuando `regex_patron` no matchea un valor. Cubre convenciones de nombres inconsistentes dentro de la misma columna origen (ej. un subconjunto de códigos con menos segmentos que el resto). Mismo criterio de grupo de captura que `regex_patron`.",
+              "tipo": "JSON",
+              "tipo_raw": "JSONField",
+              "requerido": false,
+              "automatico": false,
+              "max_length": null,
               "choices": [],
               "es_fk": false,
               "modelo_fk": null

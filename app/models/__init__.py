@@ -37,8 +37,9 @@ from .co2 import (
 from .publicacion import Autor, Publicacion, PublicacionAutor, PublicacionSitio, PublicacionType, ResultadoPublicacion
 
 from .datos import (
-    CargaArchivo, CeldaBronce, FilaBronce, FuenteDatos, MapeoColumna,
-    PasswordResetToken, RolUsuario, SolicitudNivel, Usuario,
+    CargaArchivo, CeldaBronce, FilaBronce, FuenteDatos, HistorialFuenteDatos, MapeoColumna,
+    PasswordResetToken, PermisoFuenteDatos, RolUsuario, SolicitudAccesoFuenteDatos,
+    SolicitudNivel, Usuario,
 )
 
 from .reglas import AplicacionRegla, ReglaAutollenado
@@ -105,7 +106,11 @@ __all__ = [
     "Usuario",
     "RolUsuario",
     "PasswordResetToken",
+    "SolicitudNivel",
+    "PermisoFuenteDatos",
+    "SolicitudAccesoFuenteDatos",
     "FuenteDatos",
+    "HistorialFuenteDatos",
     "CargaArchivo",
     "MapeoColumna",
     "FilaBronce",

@@ -83,6 +83,13 @@ DATABASES = {
         "HOST": db.hostname,
         "PORT": db.port or 5432,
         "OPTIONS": {"sslmode": "require"},
+        # La base es RDS remota: sin esto, Django abre y cierra una conexión
+        # nueva (con handshake TLS) en CADA request -~1.5s solo de conexión,
+        # medido, muy por encima del ~0.1s que tarda la query en sí- en vez de
+        # reusar la conexión del worker. CONN_HEALTH_CHECKS valida que la
+        # conexión reusada siga viva antes de usarla.
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
 }
 

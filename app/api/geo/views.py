@@ -7,7 +7,7 @@ from django.views.decorators.http import require_GET
 
 from app.models import (
     CoberturaManual, Departamento, EcosistemaManual, Municipio, MuestraBiomasa, Region, Sitio, SubmuestraGEI,
-    SubmuestraSuelo, UnidadMuestreo, Vereda,
+    SubmuestraSuelo, SubMuestraTorre, UnidadMuestreo, Vereda,
 )
 
 # Config por categoría de dato: qué modelo agregar y por qué cadena de FKs
@@ -62,6 +62,20 @@ _CATEGORIA_CONFIG = {
         # SubmuestraSuelo mezcla filas de COS (carbono_pct) y de densidad
         # aparente (densidad_aparente_g_cm3) en la misma tabla: sin este
         # exclude, "cos" contaría también filas que no son de COS.
+        "excluir_valor_nulo": True,
+    },
+    "torre": {
+        "modelo": SubMuestraTorre,
+        "prefijo_sitio": "muestra__torre__sitio",
+        "prefijo_proyecto": "muestra__fuente_datos__proyecto",
+        "campo_valor": "valor",
+        "campo_unidad": "muestra__unidad_medida__codigo",
+        "unidad_fija": None,
+        "filtro_gas": None,
+        # Análogo a "filtro_gas" pero para la variable de torre
+        # (MuestraTorre.tipo_variable) -ej. co2_flux, ustar, air_temperature-,
+        # ya que una torre reporta muchas variables en la misma tabla.
+        "filtro_variable": "muestra__tipo_variable",
         "excluir_valor_nulo": True,
     },
 }
@@ -240,6 +254,39 @@ def sitios_geojson(request):
     resumen_biomasa_por_sitio = _resumen_por_sitio_generico(biomasa_qs, "unidad_muestreo__sitio_id", "prom_tonc_ha")
     resumen_cos_por_sitio = _resumen_por_sitio_generico(cos_qs, "unidad_muestreo__sitio_id", "carbono_pct")
 
+    # Torre EC: igual que flujos/gas, se desagrega por variable
+    # (MuestraTorre.tipo_variable) en vez de traer un único resumen -una
+    # torre reporta muchas variables (co2_flux, ustar, air_temperature…) en
+    # la misma tabla, y el cliente elige cuál pintar en el mapa.
+    SITIO_TORRE = "muestra__torre__sitio_id"
+    torre_base = SubMuestraTorre.objects.exclude(fecha=None).exclude(valor=None).exclude(**{SITIO_TORRE: None})
+    if desde:
+        torre_base = torre_base.filter(fecha__gte=desde)
+    if hasta:
+        torre_base = torre_base.filter(fecha__lte=hasta)
+
+    resumen_por_sitio_y_variable = {}
+    for fila in torre_base.values(SITIO_TORRE, "muestra__tipo_variable").annotate(
+        total=Count("id"), desde=Min("fecha"), hasta=Max("fecha")
+    ):
+        resumen_por_sitio_y_variable.setdefault(fila[SITIO_TORRE], {})[fila["muestra__tipo_variable"]] = {
+            "total_muestras": fila["total"],
+            "primera_fecha": fila["desde"],
+            "ultima_fecha": fila["hasta"],
+            "ultimo_valor": None,
+            "ultima_unidad": None,
+        }
+
+    for fila in (
+        torre_base.order_by(SITIO_TORRE, "muestra__tipo_variable", "-fecha", "-id")
+        .distinct(SITIO_TORRE, "muestra__tipo_variable")
+        .values(SITIO_TORRE, "muestra__tipo_variable", "valor", "muestra__unidad_medida__codigo")
+    ):
+        r = resumen_por_sitio_y_variable.get(fila[SITIO_TORRE], {}).get(fila["muestra__tipo_variable"])
+        if r is not None:
+            r["ultimo_valor"] = float(fila["valor"]) if fila["valor"] is not None else None
+            r["ultima_unidad"] = fila["muestra__unidad_medida__codigo"]
+
     features = []
     for sitio in sitios:
         proyectos = {}
@@ -325,6 +372,22 @@ def sitios_geojson(request):
                 # tiene mediciones de esa categoría.
                 "resumen_biomasa": _formatear_resumen_simple(resumen_biomasa_por_sitio.get(sitio.pk), "tonc_ha"),
                 "resumen_cos": _formatear_resumen_simple(resumen_cos_por_sitio.get(sitio.pk), "pct"),
+                # Resumen desagregado por variable de torre EC (co2_flux,
+                # ustar, air_temperature…), igual criterio que resumen_por_gas.
+                "resumen_torre": {
+                    variable: {
+                        "total_muestras": r["total_muestras"],
+                        "rango_fechas": {
+                            "desde": r["primera_fecha"].isoformat() if r["primera_fecha"] else None,
+                            "hasta": r["ultima_fecha"].isoformat() if r["ultima_fecha"] else None,
+                        },
+                        "ultima_medicion": (
+                            {"fecha": r["ultima_fecha"].isoformat(), "valor": r["ultimo_valor"], "unidad": r["ultima_unidad"]}
+                            if r["ultima_fecha"] else None
+                        ),
+                    }
+                    for variable, r in resumen_por_sitio_y_variable.get(sitio.pk, {}).items()
+                },
             },
         })
 
@@ -445,6 +508,62 @@ def series_co2(request):
     return JsonResponse({"count": len(resultados), "resultados": resultados})
 
 
+@require_GET
+def series_torre(request):
+    """Lecturas crudas de una variable de torre EC (una fila por
+    SubMuestraTorre con fecha), análogo a series_co2 pero para SubMuestraTorre
+    en vez de SubmuestraGEI. ?variable= es obligatorio -sin filtrar, mezclaría
+    valores de escalas muy distintas (ej. flujo de CO2 con temperatura del
+    aire) en la misma serie-. Acepta además sitio, desde y hasta -mismo
+    criterio que series_co2, pensado para una gráfica de tendencia reciente
+    (ej. últimos 3 meses) en el panel de detalle de un sitio con torre-."""
+    variable = request.GET.get("variable")
+    if not variable:
+        return JsonResponse({"error": "variable es requerido"}, status=400)
+
+    qs = (
+        SubMuestraTorre.objects
+        .filter(muestra__tipo_variable=variable)
+        .exclude(valor=None)
+        .select_related("muestra__unidad_medida", "muestra__torre__sitio")
+        .order_by("fecha")
+    )
+
+    sitio_id = request.GET.get("sitio")
+    if sitio_id:
+        qs = qs.filter(muestra__torre__sitio_id=sitio_id)
+
+    desde = request.GET.get("desde")
+    if desde:
+        qs = qs.filter(fecha__gte=desde)
+
+    hasta = request.GET.get("hasta")
+    if hasta:
+        qs = qs.filter(fecha__lte=hasta)
+
+    campos = qs.values(
+        "fecha",
+        "valor",
+        "muestra__unidad_medida__codigo",
+        "muestra__torre__sitio_id",
+        "muestra__torre__sitio__nombre",
+    )
+
+    resultados = [
+        {
+            "fecha": f["fecha"].isoformat(),
+            "valor": float(f["valor"]) if f["valor"] is not None else None,
+            "unidad": f["muestra__unidad_medida__codigo"],
+            "variable": variable,
+            "sitio_id": f["muestra__torre__sitio_id"],
+            "sitio_nombre": f["muestra__torre__sitio__nombre"],
+        }
+        for f in campos
+    ]
+
+    return JsonResponse({"count": len(resultados), "resultados": resultados})
+
+
 def _aplicar_filtros_comunes(qs, request, categoria="flujos"):
     """Filtros de fecha/gas/ubicación que comparten resumen_geografico,
     resumen_categorico y (parcialmente) series_co2. "categoria" decide de
@@ -459,6 +578,11 @@ def _aplicar_filtros_comunes(qs, request, categoria="flujos"):
         gas = request.GET.get("gas")
         if gas:
             qs = qs.filter(**{config["filtro_gas"]: gas.upper()})
+
+    if config.get("filtro_variable"):
+        variable = request.GET.get("variable")
+        if variable:
+            qs = qs.filter(**{config["filtro_variable"]: variable})
 
     desde = request.GET.get("desde")
     if desde:
