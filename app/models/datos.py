@@ -487,6 +487,20 @@ class MapeoColumna(TimestampedModel):
         help_text="Qué hacer con las filas donde esta columna viene vacía: dejarlas vacías, repetir hacia abajo el "
                    "último valor visto, usar un valor fijo, o no crear el registro para esas filas.",
     )
+
+    ESTRATEGIA_INVALIDO_CHOICES = [
+        ("bloquear", "Bloquear fila"),
+        ("aceptar", "Aceptar y continuar"),
+    ]
+    estrategia_invalido = models.CharField(
+        "estrategia para valores fuera de catálogo", max_length=20,
+        choices=ESTRATEGIA_INVALIDO_CHOICES, default="bloquear",
+        help_text="Qué hacer cuando esta columna tiene choices/FK y el valor de origen no matchea ninguna opción "
+                   "permitida (error 'fuera_de_vocabulario'): bloquear la fila como antes, o aceptar el valor "
+                   "crudo tal cual (se guarda igual en el campo destino, Django no lo valida a nivel de base de "
+                   "datos) y seguir promoviendo el resto de la fila, dejando la celda marcada como advertencia "
+                   "-no error- para corregir después sin perder el dato (ver CeldaBronce.advertencia).",
+    )
     valor_relleno_manual = models.CharField(
         "valor manual para nulos", max_length=500, blank=True, default="",
         help_text="Valor usado para las filas vacías de esta columna cuando estrategia_nulos es 'manual'.",
@@ -505,6 +519,21 @@ class MapeoColumna(TimestampedModel):
                    "el flujo de cada gas en su propia columna (formato ancho) en vez de una columna "
                    "'gas' + una columna 'valor' (formato largo). Cada columna con gas_fijo genera su "
                    "propio par MuestraGEI/SubmuestraGEI por fila.",
+    )
+    orden_dominancia = models.CharField(
+        "orden de dominancia", max_length=12, choices=[("Primaria", "Primaria"), ("Secundaria", "Secundaria"), ("Terciaria", "Terciaria")],
+        blank=True,
+        help_text="Solo aplica cuando modelo_destino es 'CoberturaManual' y campo_destino es 'porcentaje': "
+                   "fija a qué fila de CoberturaManual.orden_dominancia corresponde esta columna, para archivos "
+                   "que traen el % de cobertura primaria/secundaria/terciaria en columnas separadas (ver "
+                   "CoberturaManual.orden_dominancia).",
+    )
+    fuente_externa = models.ForeignKey(
+        "app.FuenteExterna", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="mapeos_columna", verbose_name="fuente externa",
+        help_text="Solo aplica cuando modelo_destino es 'ExposicionExterna' y campo_destino es 'distancia_m': "
+                   "fija a qué FuenteExterna (drenaje, fuego, pastoreo, cultivo) corresponde esta columna, ya "
+                   "que una unidad de muestreo puede tener varias filas de ExposicionExterna (una por fuente).",
     )
 
     class Meta:
@@ -589,6 +618,12 @@ class CeldaBronce(TimestampedModel):
     error = models.TextField(
         "error de validación", blank=True, null=True,
         help_text="Mensaje de validación de esta celda, si lo tiene. Vacío = sin error.",
+    )
+    advertencia = models.TextField(
+        "advertencia de validación", blank=True, null=True,
+        help_text="Mensaje de validación NO bloqueante (ej. valor fuera de catálogo con "
+                   "MapeoColumna.estrategia_invalido='aceptar'): a diferencia de `error`, no bloquea la fila "
+                   "-se promueve igual, con este valor crudo- pero se deja visible para corregir después.",
     )
     editado = models.BooleanField(
         "editado manualmente", default=False,

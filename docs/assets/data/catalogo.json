@@ -2670,12 +2670,12 @@
             {
               "nombre": "estado_conservacion",
               "verbose_name": "estado de conservación",
-              "help_text": "Estado del ecosistema frente a la presencia de manejo humano (taxonomía del vocabulario IDEAM).",
+              "help_text": "Estado del ecosistema frente a la presencia de manejo humano (taxonomía del vocabulario IDEAM). max_length ampliado respecto a las opciones del catálogo para poder aceptar valores crudos fuera de vocabulario (ver MapeoColumna.estrategia_invalido) sin truncarlos.",
               "tipo": "Texto",
               "tipo_raw": "CharField",
               "requerido": false,
               "automatico": false,
-              "max_length": 20,
+              "max_length": 50,
               "choices": [
                 {
                   "valor": "Natural",
@@ -5982,7 +5982,7 @@
           "verbose_name": "mapeo de columna",
           "verbose_name_plural": "mapeos de columnas",
           "descripcion": "Mapeo de una columna del archivo cargado hacia un campo del modelo destino, con su transformación.",
-          "total_campos": 16,
+          "total_campos": 19,
           "campos": [
             {
               "nombre": "carga",
@@ -6204,6 +6204,28 @@
               "modelo_fk": null
             },
             {
+              "nombre": "estrategia_invalido",
+              "verbose_name": "estrategia para valores fuera de catálogo",
+              "help_text": "Qué hacer cuando esta columna tiene choices/FK y el valor de origen no matchea ninguna opción permitida (error 'fuera_de_vocabulario'): bloquear la fila como antes, o aceptar el valor crudo tal cual (se guarda igual en el campo destino, Django no lo valida a nivel de base de datos) y seguir promoviendo el resto de la fila, dejando la celda marcada como advertencia -no error- para corregir después sin perder el dato (ver CeldaBronce.advertencia).",
+              "tipo": "Texto",
+              "tipo_raw": "CharField",
+              "requerido": true,
+              "automatico": false,
+              "max_length": 20,
+              "choices": [
+                {
+                  "valor": "bloquear",
+                  "etiqueta": "Bloquear fila"
+                },
+                {
+                  "valor": "aceptar",
+                  "etiqueta": "Aceptar y continuar"
+                }
+              ],
+              "es_fk": false,
+              "modelo_fk": null
+            },
+            {
               "nombre": "valor_relleno_manual",
               "verbose_name": "valor manual para nulos",
               "help_text": "Valor usado para las filas vacías de esta columna cuando estrategia_nulos es 'manual'.",
@@ -6254,6 +6276,45 @@
               ],
               "es_fk": false,
               "modelo_fk": null
+            },
+            {
+              "nombre": "orden_dominancia",
+              "verbose_name": "orden de dominancia",
+              "help_text": "Solo aplica cuando modelo_destino es 'CoberturaManual' y campo_destino es 'porcentaje': fija a qué fila de CoberturaManual.orden_dominancia corresponde esta columna, para archivos que traen el % de cobertura primaria/secundaria/terciaria en columnas separadas (ver CoberturaManual.orden_dominancia).",
+              "tipo": "Texto",
+              "tipo_raw": "CharField",
+              "requerido": false,
+              "automatico": false,
+              "max_length": 12,
+              "choices": [
+                {
+                  "valor": "Primaria",
+                  "etiqueta": "Primaria"
+                },
+                {
+                  "valor": "Secundaria",
+                  "etiqueta": "Secundaria"
+                },
+                {
+                  "valor": "Terciaria",
+                  "etiqueta": "Terciaria"
+                }
+              ],
+              "es_fk": false,
+              "modelo_fk": null
+            },
+            {
+              "nombre": "fuente_externa",
+              "verbose_name": "fuente externa",
+              "help_text": "Solo aplica cuando modelo_destino es 'ExposicionExterna' y campo_destino es 'distancia_m': fija a qué FuenteExterna (drenaje, fuego, pastoreo, cultivo) corresponde esta columna, ya que una unidad de muestreo puede tener varias filas de ExposicionExterna (una por fuente).",
+              "tipo": "FK (relación)",
+              "tipo_raw": "ForeignKey",
+              "requerido": false,
+              "automatico": false,
+              "max_length": null,
+              "choices": [],
+              "es_fk": true,
+              "modelo_fk": "FuenteExterna"
             }
           ]
         }

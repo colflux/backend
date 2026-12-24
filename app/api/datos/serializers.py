@@ -50,6 +50,7 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
     sitio = serializers.SerializerMethodField()
     ultima_carga_importada_id = serializers.SerializerMethodField()
     carga_bronce_pendiente_id = serializers.SerializerMethodField()
+    carga_bronce_completa_id = serializers.SerializerMethodField()
 
     class Meta:
         model = FuenteDatos
@@ -79,6 +80,7 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
             "created_at",
             "ultima_carga_importada_id",
             "carga_bronce_pendiente_id",
+            "carga_bronce_completa_id",
         ]
         read_only_fields = ["created_at"]
 
@@ -109,6 +111,26 @@ class FuenteDatosSerializer(serializers.ModelSerializer):
             return mapa.get(obj.id)
         carga = (
             obj.cargas.filter(filas_bronce__estado__in=["pendiente", "valido", "invalido"])
+            .order_by("-created_at")
+            .distinct()
+            .first()
+        )
+        return carga.pk if carga else None
+
+    def get_carga_bronce_completa_id(self, obj):
+        # Carga de bronce donde el 100% de las filas ya se promovieron (sin
+        # ninguna pendiente/valida/invalida), pero que todavía NO pasó por el
+        # paso -futuro, no construido todavía- de promoción a la capa
+        # "silver": deliberadamente NO se trata como `ultima_carga_importada_id`
+        # (eso implicaría usar el mismo ícono/vista que el flujo clásico
+        # terminado). Solo sirve para que el frontend muestre un badge propio
+        # "Bronce completo", distinto de "pendiente" y de "completo".
+        mapa = self.context.get("carga_bronce_completa_por_fuente")
+        if mapa is not None:
+            return mapa.get(obj.id)
+        carga = (
+            obj.cargas.filter(filas_bronce__isnull=False)
+            .exclude(filas_bronce__estado__in=["pendiente", "valido", "invalido"])
             .order_by("-created_at")
             .distinct()
             .first()
