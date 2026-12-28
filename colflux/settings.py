@@ -133,6 +133,14 @@ EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "1") == "1"
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
 DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "COLFLUX <colflux.plataforma@gmail.com>")
 
+# ── CAPTCHA (Cloudflare Turnstile) ─────────────────────────────────────────────
+# Protege login, registro y recuperación de contraseña contra bots (ver
+# app/api/auth/captcha.py). Vacío = verificación apagada (desarrollo local).
+# TURNSTILE_HOSTNAMES (opcional, separados por coma): si se define, solo se
+# aceptan tokens emitidos en esos dominios.
+TURNSTILE_SECRET_KEY = os.environ.get("TURNSTILE_SECRET_KEY", "")
+TURNSTILE_HOSTNAMES = [h.strip() for h in os.environ.get("TURNSTILE_HOSTNAMES", "").split(",") if h.strip()]
+
 # ── DRF ───────────────────────────────────────────────────────────────────────
 REST_FRAMEWORK = {
     # Limita fuerza bruta / abuso en los endpoints públicos de auth; el resto de

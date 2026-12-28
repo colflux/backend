@@ -17,6 +17,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
+from app.api.auth.captcha import verificar_captcha
 from app.api.usuario.serializers import UsuarioSerializer
 from app.models import PasswordResetToken, Usuario
 
@@ -30,6 +31,10 @@ class LoginView(APIView):
     throttle_scope = "login"
 
     def post(self, request):
+        error_captcha = verificar_captcha(request, "login")
+        if error_captcha:
+            return Response({"error": error_captcha}, status=status.HTTP_400_BAD_REQUEST)
+
         correo = (request.data.get("correo") or "").strip()
         password = request.data.get("password") or ""
         if not correo or not password:
@@ -63,8 +68,16 @@ class RegistroView(APIView):
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "registro"
 
-    @transaction.atomic
     def post(self, request):
+        # El CAPTCHA se revisa antes de abrir la transacción: una petición de
+        # un bot se rechaza sin tocar la base de datos.
+        error_captcha = verificar_captcha(request, "registro")
+        if error_captcha:
+            return Response({"error": error_captcha}, status=status.HTTP_400_BAD_REQUEST)
+        return self._registrar(request)
+
+    @transaction.atomic
+    def _registrar(self, request):
         nombre = (request.data.get("nombre") or "").strip()
         correo = (request.data.get("correo") or "").strip()
         password = request.data.get("password") or ""
@@ -108,6 +121,10 @@ class ForgotPasswordView(APIView):
     throttle_scope = "forgot-password"
 
     def post(self, request):
+        error_captcha = verificar_captcha(request, "forgot-password")
+        if error_captcha:
+            return Response({"error": error_captcha}, status=status.HTTP_400_BAD_REQUEST)
+
         correo = (request.data.get("correo") or "").strip()
         if not correo:
             return Response({"error": "El correo es obligatorio."}, status=status.HTTP_400_BAD_REQUEST)
